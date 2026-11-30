@@ -1,0 +1,447 @@
+address parentVault = IMidnightAdapter(maker).parentVault();
+require(
+IVaultV2(parentVault).isAllocator(msg.sender)
+|| (!newIsRootRatified && IVaultV2(parentVault).isSentinel(msg.sender)),
+Unauthorized()
+);
+ratification[maker][root].isRootRatified = newIsRootRatified;
+emit SetIsRootRatified(msg.sender, maker, root, newIsRootRatified);
+return SET_IS_ROOT_RATIFIED_SUCCESS;
+}
+
+Allocators can ratify and unratify roots, and sentinels can unratify roots. Since a vault can have
+multiple allocators and sentinels, different parties managing the same roots is part of the
+design. For example, a sentinel can unratify a root after detecting a misconfigured offer, and
+a pending setIsRootRatified() transaction of an allocator that was submitted before can ratify
+the root again.
+Moreover, setIsRootRatified() does not increment rootNonce. A signature for
+setIsRootRatifiedWithSig() that was created before a root was unratified with
+setIsRootRatified() therefore remains valid and can ratify the root again. If the root had been
+unratified with setIsRootRatifiedWithSig(), the signature would revert with
+RatifiedStatusChanged().
+It is recommended to add nonce protection to setIsRootRatified(), e.g. by passing the expected
+rootNonce and incrementing it in the same way as setIsRootRatifiedWithSig().
+
+TRST-R-6 setIsRootRatifiedWithSig() signatures can be submitted by other authorized
+parties
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+setIsRootRatifiedWithSig() requires both msg.sender and the signer to be an allocator, or a
+sentinel when unratifying, but it does not require them to be the same account. Hence, an
+allocator can submit a signature that was signed by another allocator or by a sentinel, and a
+sentinel can submit an unratifying signature that was signed by an allocator.
+This does not escalate permissions since sentinels can still only unratify roots. However, it
+contradicts the purpose of permissioning the function as documented in the NatSpec:
+/// @dev Permissioned to not let people extract the signature of a batch and start
+taking before or take even though the batch reverted. Both the caller and the signer
+are subject to the same authorization as setIsRootRatified.
+
+Since a vault can have multiple allocators and sentinels, an authorized party other than the
+intended submitter can extract a signature from a pending batch and execute it separately,
+either before the batch or after the batch reverted.
+It is recommended to require the signer to be msg.sender, since the purpose of the signature
+is clear signing. If signatures are intended to be submitted by a different account, the intended
+submitter should be included in the signed data instead.
+Additionally, allocators and sentinels could be allowed to authorize other addresses, e.g. a
+bundler, to act on their behalf through Midnight’s authorization system. As Midnight
+authorizations are not scoped to a vault, it should be documented that an authorized address
+can manage roots for every adapter whose parent vault has the authorizer as an allocator or
+sentinel.
+
+TRST-R-7 Global minRate should be replaced with a minimum rate curve keyed on time
+to maturity
+minRate is a single per-second rate floor that the curator can set without a timelock. Its
+NatSpec describes it as a guard against operational errors when buying that also bounds the
+rate decrease of loss sales. In onSell(), it is checked against the market’s rate after a sale with
+a shortfall, and in onBuy(), against the market’s rate after the purchase:
+uint256 amortizedValue =
+(newNetCredit - boughtNetCredit).mulDivUp(WAD, WAD + _marketData.rate * ttm) +
+paidAssets;
+_marketData.rate = (newNetCredit - amortizedValue).mulDivDown(WAD, amortizedValue *
+ttm).toUint64();
+require(_marketData.rate >= minRate, BuyRateTooLow());
+
+A single floor cannot express a term structure. The yield a curator considers acceptable
+typically depends on the time to maturity, but the same floor applies to purchases of all
+maturities. A floor that is suitable for one term is therefore either too permissive or too strict
+for other terms. The adapter already defines a duration ladder for exposure caps, but minRate
+does not make use of it.
+Moreover, the check in onBuy() applies to the market’s blended rate after the purchase, not
+to the rate of the purchase itself. A purchase at a rate below minRate is therefore accepted
+as long as the adapter’s existing position in the market yields enough to keep the blended rate
+above minRate.
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+It is recommended to replace minRate with one minimum rate per duration bucket and to
+select the bucket by the market’s time to maturity in onBuy() and onSell(). Since a time to
+maturity below the first duration needs a floor as well, one more value than the number of
+durations is required.
+In onBuy(), the rate of the purchase itself, (boughtNetCredit - paidAssets) / (paidAssets *
+ttm), should be checked against the floor as well. Similarly, in onSell(), the rate implied by the
+sale itself, (soldNetCredit - sellerAssets) / (sellerAssets * ttm), should be checked against a
+maximum rate per duration bucket. Currently, a sale is only bounded by the all-or-nothing
+flags noSalesBelowFaceValue and noSalesWithShortfall, and by minRate on the market’s
+rate after a sale with a shortfall, which also depends on the size of the remaining position. The
+setter should keep the current property of not being timelocked, since it can only restrict
+trades. If the team prefers not to change the design, it should be documented that minRate
+is a single floor that does not depend on the time to maturity, that it bounds the market’s
+blended rate and not individual purchases or sales, and that pricing per maturity is expected
+to be enforced by the ratifiers.
+
+TRST-R-8 Coding style improvements
+Several coding style and consistency issues were identified:
+•
+
+•
+
+Function parameter names in IMidnightAdapter don’t match the names in
+MidnightAdapter. For example, onBuy() names its parameters id, buyerAssets, units,
+pendingFeeIncrease and data in the interface but marketId, paidAssets,
+boughtCredit, buyPendingFeeIncrease and callbackData in the implementation.
+Similar differences exist in onSell(), allocate(), deallocate(), isRatified() and in the
+return values of durationAllocations() and realAssets(). It’s recommended to align the
+names.
+The id of the duration caps is computed as keccak256(abi.encode("duration",
+address(this), packedDurations.get(i))). Ids that encode the adapter’s address
+together with another value use a prefix that starts with "this/", e.g.
+"this/marketParams" in MorphoMarketV1AdapterV2. It’s recommended to use
+"this/duration" as the prefix for consistency.
+
+TRST-R-9 revoke() prevents no-ops
+The audit guidelines state that no-ops should not
+MidnightAdapter.revoke() reverts if the data is not pending:
+function revoke(bytes calldata data) external {
+require(
+msg.sender == IVaultV2(parentVault).curator() ||
+IVaultV2(parentVault).isSentinel(msg.sender),
+NotAuthorized()
+);
+require(executableAt[data] != 0, DataNotTimelocked());
+
+be
+
+prevented. However,
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Revoking data that is not pending, e.g. because it has already been executed or revoked, is a
+no-op but reverts with DataNotTimelocked().
+It’s recommended to allow no-ops in revoke() or to document the deviation from the audit
+guidelines.
+
+TRST-R-10 Cap ids could be made configurable by the curator
+The vault’s caps for the adapter’s positions are tracked under the ids returned by ids():
+function ids(Market memory market) public view returns (bytes32[] memory) {
+bytes32[] memory idsArray = new bytes32[](4 + market.collateralParams.length * 2);
+uint256 j;
+idsArray[j++] = adapterId;
+idsArray[j++] = keccak256(abi.encode("enterGate", market.enterGate));
+idsArray[j++] = keccak256(abi.encode("liquidatorGate", market.liquidatorGate));
+idsArray[j++] = keccak256(abi.encode("rcfThreshold", market.rcfThreshold));
+for (uint256 i = 0; i < market.collateralParams.length; i++) {
+idsArray[j++] = keccak256(abi.encode("collateralToken",
+market.collateralParams[i].token));
+idsArray[j++] = keccak256(abi.encode("collateralParams",
+market.collateralParams[i]));
+}
+return idsArray;
+}
+
+Curators may want to cap dimensions within the adapter that are not covered by these ids,
+for example:
+•
+•
+•
+
+A specific market.
+Collateral parameters that share a property across collateral tokens, e.g. a certain
+LLTV or oracle.
+Specific combinations of enterGate, liquidatorGate and rcfThreshold. Each of them is
+capped individually, so any combination of allowed values can be entered.
+
+Additionally, the duration ids include the adapter’s address, so duration caps only apply per
+adapter, whereas the gate, RCF threshold and collateral ids are shared by all adapters. A
+curator using several MidnightAdapter instances therefore cannot cap the exposure to a
+duration across them. Such a cap could not simply be tracked as a VaultV2 allocation: positions
+move into shorter durations as time passes, without any allocation or deallocation, so the
+allocations stored by the vault would become stale and overstate the exposure to longer
+durations. This is why the adapter computes the duration allocations from its positions
+whenever it checks the caps.
+It is recommended to consider letting the curator configure additional cap ids. As
+VaultV2.deallocate() requires a non-zero allocation for every id returned by the adapter, the
+ids of a market must not change while the adapter holds a position in it. Additional ids should
+therefore be fixed when a market is first entered or only apply to markets entered afterward.
+A duration cap across adapters would have to be checked against fresh values instead, for
+example by summing, at check time, the net credit that all of the vault’s MidnightAdapter
+instances hold in markets with at least that duration left to maturity.
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+TRST-R-11 Documentation improvements
+Several places where the documentation could be improved were identified:
+•
+
+•
+
+•
+
+•
+
+The NatSpec of MidnightAdapter states that its timelocks must be properly set before
+the adapter is added to the vault. It should also state that no unsafe actions may be
+pending at that point, since actions submitted while the timelocks were lower remain
+executable at their original executableAt.
+When a vault holds a MidnightAdapter and, through MorphoVaultV1Adapter, another
+vault with a MidnightAdapter, the inner adapter cannot sell to the outer adapter.
+onBuy() of the outer adapter calls accrueInterest() on the outer vault, which reads the
+inner vault’s assets and thereby calls realAssets() of the inner adapter. This call reverts
+while the inner adapter’s sale is in progress. The trade only succeeds if the interest of
+either vault has already been accrued earlier in the same transaction.
+The NatSpec of MidnightAdapter states that buy offers can set callbackData to
+abi.encode(address(this), market) to withdraw from another Midnight market on the
+adapter. However, onBuy() decodes callbackData as an address and bytes, and then
+decodes the bytes as a market. The correct encoding is therefore
+abi.encode(address(this), abi.encode(market)), as the next line of the NatSpec also
+implies.
+The NatSpec of setConsumed() states that setting type(uint128).max cancels all offers
+of the adapter in the group. However, the offers are only fully consumed. Midnight
+still allows fully consumed offers to be taken for 0 units, or for amounts that round
+down to 0 assets.
+
+It is recommended to document the first two points and to correct the last two comments.
+
+TRST-R-12 isRatified() does not validate the offer’s Midnight address
+MidnightAdapter.isRatified() neither checks offer.market.midnight nor offer.market.chainId,
+and the comment listing the fields that are checked later does not mention them:
+// Gates, RCF threshold, collaterals and durations will be checked in onBuy.
+
+Midnight validates both fields when a market is created, so trades on the adapter’s Midnight
+are not affected. However, other contracts that call isRatified() get an incorrect view of which
+offers the adapter has ratified.
+It is recommended to require that offer.market.midnight equals midnight in isRatified() and
+to update the comment to state that the chain id is validated by Midnight on market creation,
+keeping existing markets after a fork backwards-compatible.
+
+TRST-R-13 Buy-side re-entrancy safety of onBuy() relies on undocumented assumptions
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+On the sell side, the MidnightAdapter uses Midnight’s liquidation lock to reject nested
+operations on a market while a sale is in progress (SellInProgress and OtherSellInProgress).
+Midnight only sets this lock for the seller of a take, so there is no equivalent guard while the
+adapter buys.
+In onBuy(), the bought market is written to storage (net credit, rate and market list) before
+the purchase is reported to the vault. In between, the purchase may be funded by deallocating
+from another adapter:
+uint256 idleAssets = IERC20(asset).balanceOf(parentVault);
+if (callbackData.length > 0 && paidAssets > idleAssets) {
+(address fundingAdapter, bytes memory fundingData) = abi.decode(callbackData,
+(address, bytes));
+if (fundingAdapter == address(this)) {
+withdrawToVault(abi.decode(fundingData, (Market)), paidAssets - idleAssets);
+} else {
+IVaultV2(parentVault).deallocate(fundingAdapter, fundingData, paidAssets idleAssets);
+}
+}
+
+During this call, realAssets() already includes the purchase although the vault has not paid for
+it yet, and nested operations on the same market, such as withdrawToVault(),
+forceDeallocate() or another take, are not rejected. This is currently safe:
+•
+•
+
+•
+
+The vault does not use the overstated value, since its total assets are cached for the
+transaction in firstTotalAssets by the earlier accrueInterest() call.
+Each operation reports the difference between the live and the stored net credit and
+then overwrites the stored value, and onBuy() reports its own change from local
+variables, so nested changes add up to the correct total.
+The funding adapter is trusted not to call back into the MidnightAdapter or the vault,
+as VaultV2 requires that adapters do not re-enter it. This is a guideline for curators
+that is not enforced, and the MidnightAdapter itself already re-enters the vault, as the
+forceDeallocate() branch of its deallocate() calls accrueInterest(). Another
+MidnightAdapter cannot be the funding adapter, since its deallocate() reverts with
+SelfAllocationOnly.
+
+However, none of these assumptions is stated in the MidnightAdapter, and a future change
+could break them unnoticed, for example by moving the funding call above the storage
+updates or by computing the reported change from storage. It’s recommended to document
+the assumptions that make reentrancy safe as they are not explained sufficiently by the code
+alone.
+To implement tighter restrictions on the reentrancy surface, a transient per-market flag could
+be set before the funding call and cleared after the purchase is reported to the vault. The flag
+would be checked in isRatified(), take(), withdrawToVault() and the forceDeallocate() branch
+of deallocate(), which covers trades where the adapter is the maker or the taker. As the selffunding route may withdraw from the bought market, it would have to use an internal variant
+of withdrawToVault().
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+TRST-R-14 The rate rounding in onBuy() and onSell() should be documented
+onBuy() recomputes a market’s rate after every buy, and onSell() does so after every sale with
+a shortfall:
+// onBuy()
+uint256 amortizedValue =
+(newNetCredit - boughtNetCredit).mulDivUp(WAD, WAD + _marketData.rate * ttm) +
+paidAssets;
+_marketData.rate = (newNetCredit - amortizedValue).mulDivDown(WAD, amortizedValue *
+ttm).toUint64();
+// onSell(), shortfall branch
+uint256 amortizedValue = newNetCredit.mulDivUp(WAD, WAD + _marketData.rate * ttm) +
+shortfall;
+_marketData.rate = (newNetCredit - amortizedValue).mulDivDown(WAD, amortizedValue *
+ttm).toUint64();
+
+In both cases the carried value is rounded up and the resulting rate is rounded down. The
+rounding therefore never raises the rate and usually lowers it slightly compared to exact
+arithmetic. A lower rate brings the market’s book value, netCredit / (1 + rate * ttm), closer to
+its face value, so less than 2 + netCredit * ttm / WAD wei of interest that is not yet earned is
+counted in realAssets() immediately each time.
+Anyone can repeat the recomputation, through 0-unit takes of the adapter’s buy offers or
+takes of its below-book sell offers that are large enough to leave a shortfall. This has no
+practical impact: no value is created or lost, the position still reaches its face value at maturity,
+and each call costs at least about 140k gas. A minRate set by the curator also stops the drift.
+It’s recommended to document in onBuy() and onSell() that the rounding of the rate always
+favors the current book value, that it can be triggered repeatedly, and that its effect is
+bounded by 2 + netCredit * ttm / WAD wei per call and does not change the value reached at
+maturity.
+
+TRST-R-15 Decreasing maxTtm should not be timelocked
+setMaxTtm() is timelocked in both directions:
+function setMaxTtm(uint256 newMaxTtm) external {
+timelocked();
+maxTtm = newMaxTtm.toUint32();
+emit SetMaxTtm(newMaxTtm);
+}
+
+Increasing maxTtm allows the allocator to buy longer-dated credit, which locks the vault’s
+assets for longer, so depositors must be able to exit before it takes effect. Decreasing maxTtm
+only restricts future buys, since maxTtm is only checked in onBuy(), and does not affect
+existing positions. The timelock therefore delays a risk-reducing action, and the sentinel
+cannot decrease maxTtm at all. Therefore, it is recommended that maxTtm can be reduced
+without a timelock by both the curator and the sentinel.
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Centralization risks
+TRST-CR-1 Curator
+The curator is exposed by the parent vault. Its permissions are specified by VaultV2 as such:
+/// @dev The curator cannot do actions that can directly hurt depositors without going
+through a timelock.
+
+Inside MidnightAdapter it can submit timelocked actions, revoke timelocked actions, unset
+forceSellable, set minRate, set noSalesWithShortfall and set noSalesBelowFaceValue.
+Timelocked functions in MidnightAdapter are the following:
+•
+•
+•
+•
+•
+•
+
+increaseTimelock()
+decreaseTimelock()
+abdicate()
+setMaxTtm()
+setForceSellable()
+setSkimRecipient()
+
+Another trust assumption on the curator concerns gated markets. Markets with an enter gate
+can block in-kind redemptions: a depositor exits through forceDeallocate() by buying the
+vault’s credit in the market, and a whitelist enter gate can prevent that. The gate’s whitelist
+can change at any time, so depositors also have to trust the gate’s controller for as long as the
+vault holds credit in that market.
+The actions that the curator can take that affect user deposits are timelocked such that users
+can exit if they detect a malicious timelocked action. For example, cap increases are
+timelocked, so if the curator gives a gated market a non-zero cap, depositors who disagree
+can exit before it takes effect. Malicious timelocked actions can also be more subtle. An
+example concerns gas consumption, where the curator can register an excessive number of
+adapters to DOS user interactions, even though the code itself is not malicious. Thus, detecting
+a malicious curator requires continuous monitoring and deep technical understanding.
+
+TRST-CR-2 Allocator
+The allocator is exposed by the parent vault. Its permissions are specified by VaultV2 as such:
+/// @dev Allocators can move funds between markets in the boundaries set by caps
+without going through timelocks.
+
+Inside MidnightAdapter and its ratifiers it can set and unset ratified roots, take offers on behalf
+of the adapter, call setConsumed() for a Midnight group on behalf of the adapter and manage
+sub-ratifiers. As a result, allocators can create losses within the limits set by the caps and the
+curator’s guardrails minRate, noSalesWithShortfall and noSalesBelowFaceValue.
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+If the ids of a Midnight market are only capped relatively, an allocator can bypass the relative
+caps with short-term deposits, as documented in VaultV2, and allocate up to all of the vault’s
+assets to that market. Positions in Midnight markets are less liquid than those of the other
+adapters, as they are generally locked until maturity unless the credit is sold. Depositors
+therefore trust the allocator not to concentrate the vault’s assets in Midnight markets beyond
+what the relative caps intend.
+
+TRST-CR-3 Sentinel
+The sentinel is exposed by the parent vault. It is a role that can only perform risk-off actions
+like revoking timelocked actions and deallocating funds.
+Inside MidnightAdapter and its ratifiers, the sentinel can unset ratified roots, revoke
+timelocked actions, unset forceSellable, call setConsumed() for a Midnight group on behalf of
+the adapter and revoke sub-ratifiers.
+
+TRST-CR-4 Skim recipient
+The skim recipient can withdraw any funds that are owned by the adapter. This includes
+rewards that are distributed to Midnight creditors. User funds are not accessible since they
+are owned by the vault.
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Systemic risks
+TRST-SR-1 Token risks and assumptions
+The MidnightAdapter interacts with an external asset. The asset must satisfy the token
+assumptions described in Midnight:
+/// TOKEN SAFETY REQUIREMENTS
+/// @dev List of assumptions on tokens that guarantee that Midnight behaves as
+expected:
+/// - It should be ERC-20 compliant, except that it can omit return values on transfer
+and transferFrom. In particular, it should not revert because a transfer is no-op.
+/// - Midnight's balance of the token should only decrease on transfer and
+transferFrom.
+/// - It should not re-enter Midnight on transfer nor transferFrom.
+/// - Midnight must send/receive exactly the requested amount on transfers.
+
+Using a token that does not satisfy the safety requirements can lead to loss of funds.
+
+TRST-SR-2 MidnightAdapter depends on Morpho Midnight and VaultV2
+MidnightAdapter integrates with Morpho Midnight and VaultV2. An exploit, accounting
+failure, or loss of availability in any dependency can expose users to losses. MidnightAdapter
+cannot isolate users from failures in those contracts.
+
+TRST-SR-3 MidnightAdapterRateRatifierV1 and MidnightAdapter use simple instead of
+compounded interest
+MidnightAdapterRateRatifierV1 converts a maker’s signed per-second rate into a price bound
+of 1 / (1 + rate * timeToMaturity) using the money market quoting method. While this is
+intentional, it must be understood that a compounded per-second rate over timeToMaturity
+is higher than a simple rate. The error increases as timeToMaturity and the rate increase. E.g.
+a per-second rate of 10%/1year would result in roughly 10.5% when compounded each
+second.
+The same simple interest method is used in MidnightAdapter when converting between credit
+and amortized assets.
+
+

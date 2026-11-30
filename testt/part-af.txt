@@ -1,0 +1,1500 @@
+    16	
+    17	import {IVaultV2} from "../../../interfaces/IVaultV2.sol";
+    18	import {IMidnightAdapter} from "../interfaces/IMidnightAdapter.sol";
+    19	
+    20	/// @dev See comments in lib/midnight/src/ratifiers/RateRatifierV1.sol. The difference is that roots are ratified by the parent vault's allocators and sentinels instead of the maker's authorized addresses.
+    21	/// @dev Allocators of the adapter's parent vault can ratify or unratify roots; sentinels can only unratify.
+    22	/// @dev Allocators and sentinels can authorize other addresses through the adapter's Midnight instance to act on their behalf.
+    23	/// @dev Approved roots remain ratified after an allocator is removed, until explicitly unratified.
+    24	contract MidnightAdapterRateRatifierV1 is IMidnightAdapterRateRatifierV1 {
+    25	    using UtilsLib for uint256;
+    26	
+    27	    mapping(address maker => mapping(bytes32 root => Ratification)) public ratification;
+    28	
+    29	    function isRootRatified(address maker, bytes32 root) external view returns (bool) {
+    30	        return ratification[maker][root].isRootRatified;
+    31	    }
+    32	
+    33	    function rootNonce(address maker, bytes32 root) external view returns (uint128) {
+    34	        return ratification[maker][root].rootNonce;
+    35	    }
+    36	
+    37	    function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified, address onBehalf)
+    38	        external
+    39	        returns (bytes32)
+    40	    {
+    41	        address parentVault = IMidnightAdapter(maker).parentVault();
+    42	        require(
+    43	            (IVaultV2(parentVault).isAllocator(onBehalf)
+    44	                    || (!newIsRootRatified && IVaultV2(parentVault).isSentinel(onBehalf)))
+    45	                && (msg.sender == onBehalf
+    46	                    || IMidnight(IMidnightAdapter(maker).midnight()).isAuthorized(onBehalf, msg.sender)),
+    47	            Unauthorized()
+    48	        );
+    49	        ratification[maker][root].isRootRatified = newIsRootRatified;
+    50	        emit SetIsRootRatified(msg.sender, onBehalf, maker, root, newIsRootRatified);
+    51	        return SET_IS_ROOT_RATIFIED_SUCCESS;
+    52	    }
+    53	
+    54	    /// @dev Permissioned to not let people extract the signature of a batch and start taking before or take even though the batch reverted.
+    55	    /// @dev The signer must be an allocator, or a sentinel when unratifying. The caller must be the signer or be authorized by the signer on Midnight.
+    56	    function setIsRootRatifiedWithSig(
+    57	        address maker,
+    58	        bytes32 root,
+    59	        uint256 height,
+    60	        bool newIsRootRatified,
+    61	        uint128 nonce,
+    62	        uint256 deadline,
+    63	        uint8 v,
+    64	        bytes32 r,
+    65	        bytes32 s
+    66	    ) external returns (bytes32) {
+    67	        address parentVault = IMidnightAdapter(maker).parentVault();
+    68	        require(deadline >= block.timestamp, DeadlineExpired());
+    69	        bytes32 hashStruct = keccak256(
+    70	            abi.encode(HashLib.rateRatifierV1OfferTreeTypeHash(height), maker, root, newIsRootRatified, nonce, deadline)
+    71	        );
+    72	        bytes32 digest = keccak256(bytes.concat("\x19\x01", DOMAIN_SEPARATOR(), hashStruct));
+    73	        // forge-lint: disable-next-item(ecrecover) malleability is ok thanks to the nonce.
+    74	        address _signer = ecrecover(digest, v, r, s);
+    75	        require(_signer != address(0), InvalidSignature());
+    76	        require(
+    77	            (IVaultV2(parentVault).isAllocator(_signer)
+    78	                    || (!newIsRootRatified && IVaultV2(parentVault).isSentinel(_signer)))
+    79	                && (msg.sender == _signer
+    80	                    || IMidnight(IMidnightAdapter(maker).midnight()).isAuthorized(_signer, msg.sender)),
+    81	            Unauthorized()
+    82	        );
+    83	        Ratification memory _ratification = ratification[maker][root];
+    84	        if (nonce == _ratification.rootNonce) {
+    85	            ratification[maker][root] = Ratification({isRootRatified: newIsRootRatified, rootNonce: nonce + 1});
+    86	        } else {
+    87	            require(nonce < _ratification.rootNonce, InvalidNonce());
+    88	            require(_ratification.isRootRatified == newIsRootRatified, RatifiedStatusChanged());
+    89	        }
+    90	        emit SetIsRootRatifiedWithSig(
+    91	            msg.sender, _signer, maker, root, height, newIsRootRatified, nonce, _ratification.rootNonce
+    92	        );
+    93	        return SET_IS_ROOT_RATIFIED_SUCCESS;
+    94	    }
+    95	
+    96	    /// forge-lint: disable-next-item(mixed-case-function)
+    97	    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+    98	        return keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(this)));
+    99	    }
+   100	
+   101	    function isRatified(Offer memory offer, bytes memory ratifierData, address taker) external view returns (bytes32) {
+   102	        (bytes32 root, uint256 leafIndex, bytes32[] memory proof, uint256 rate, address allowedTaker) =
+   103	            abi.decode(ratifierData, (bytes32, uint256, bytes32[], uint256, address));
+   104	        require(allowedTaker == address(0) || taker == allowedTaker, UnauthorizedTaker());
+   105	        uint256 timeToMaturity = UtilsLib.zeroFloorSub(offer.market.maturity, block.timestamp);
+   106	        uint256 offerPrice = TickLib.tickToPrice(offer.tick);
+   107	        if (offer.buy) require(offerPrice <= WAD.mulDivDown(WAD, WAD + rate * timeToMaturity), WorsePrice());
+   108	        else require(offerPrice >= WAD.mulDivUp(WAD, WAD + rate * timeToMaturity), WorsePrice());
+   109	        require(
+   110	            HashLib.isLeaf(root, HashLib.hashRateRatifierV1Offer(offer, rate, allowedTaker), leafIndex, proof),
+   111	            InvalidProof()
+   112	        );
+   113	        require(ratification[offer.maker][root].isRootRatified, NotRatified());
+   114	        return CALLBACK_SUCCESS;
+   115	    }
+   116	}
+
+================================================================================
+FILE: src/adapters/midnight/ratifiers/interfaces/IMidnightAdapterPriceRatifierV1.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IRatifier} from "../../../../../lib/midnight/src/interfaces/IRatifier.sol";
+     6	
+     7	struct Ratification {
+     8	    bool isRootRatified;
+     9	    uint128 rootNonce;
+    10	}
+    11	
+    12	/// @dev keccak256("EIP712Domain(uint256 chainId,address verifyingContract)").
+    13	bytes32 constant EIP712_DOMAIN_TYPEHASH = 0x47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218;
+    14	
+    15	interface IMidnightAdapterPriceRatifierV1 is IRatifier {
+    16	    /// ERRORS ///
+    17	    error DeadlineExpired();
+    18	    error InvalidNonce();
+    19	    error InvalidProof();
+    20	    error InvalidSignature();
+    21	    error NotRatified();
+    22	    error RatifiedStatusChanged();
+    23	    error Unauthorized();
+    24	    error UnauthorizedTaker();
+    25	
+    26	    /// EVENTS ///
+    27	    event SetIsRootRatified(
+    28	        address caller, address indexed onBehalf, address indexed maker, bytes32 indexed root, bool newIsRootRatified
+    29	    );
+    30	
+    31	    event SetIsRootRatifiedWithSig(
+    32	        address caller,
+    33	        address indexed signer,
+    34	        address indexed maker,
+    35	        bytes32 indexed root,
+    36	        uint256 height,
+    37	        bool newIsRootRatified,
+    38	        uint128 signatureNonce,
+    39	        uint128 previousNonce
+    40	    );
+    41	
+    42	    function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified, address onBehalf)
+    43	        external
+    44	        returns (bytes32);
+    45	
+    46	    function setIsRootRatifiedWithSig(
+    47	        address maker,
+    48	        bytes32 root,
+    49	        uint256 height,
+    50	        bool newIsRootRatified,
+    51	        uint128 nonce,
+    52	        uint256 deadline,
+    53	        uint8 v,
+    54	        bytes32 r,
+    55	        bytes32 s
+    56	    ) external returns (bytes32);
+    57	
+    58	    /// GETTERS ///
+    59	    function DOMAIN_SEPARATOR() external view returns (bytes32);
+    60	
+    61	    function isRootRatified(address maker, bytes32 root) external view returns (bool);
+    62	    function rootNonce(address maker, bytes32 root) external view returns (uint128);
+    63	
+    64	    /// STORAGE GETTERS ///
+    65	    function ratification(address maker, bytes32 root) external view returns (bool isRootRatified, uint128 rootNonce);
+    66	}
+
+================================================================================
+FILE: src/adapters/midnight/ratifiers/interfaces/IMidnightAdapterRateRatifierV1.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IRatifier} from "../../../../../lib/midnight/src/interfaces/IRatifier.sol";
+     6	
+     7	struct Ratification {
+     8	    bool isRootRatified;
+     9	    uint128 rootNonce;
+    10	}
+    11	
+    12	/// @dev keccak256("EIP712Domain(uint256 chainId,address verifyingContract)").
+    13	bytes32 constant EIP712_DOMAIN_TYPEHASH = 0x47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218;
+    14	
+    15	interface IMidnightAdapterRateRatifierV1 is IRatifier {
+    16	    /// ERRORS ///
+    17	    error DeadlineExpired();
+    18	    error InvalidNonce();
+    19	    error InvalidProof();
+    20	    error InvalidSignature();
+    21	    error NotRatified();
+    22	    error RatifiedStatusChanged();
+    23	    error Unauthorized();
+    24	    error UnauthorizedTaker();
+    25	    error WorsePrice();
+    26	
+    27	    /// EVENTS ///
+    28	    event SetIsRootRatified(
+    29	        address caller, address indexed onBehalf, address indexed maker, bytes32 indexed root, bool newIsRootRatified
+    30	    );
+    31	    event SetIsRootRatifiedWithSig(
+    32	        address caller,
+    33	        address indexed signer,
+    34	        address indexed maker,
+    35	        bytes32 indexed root,
+    36	        uint256 height,
+    37	        bool newIsRootRatified,
+    38	        uint128 signatureNonce,
+    39	        uint128 previousNonce
+    40	    );
+    41	
+    42	    function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified, address onBehalf)
+    43	        external
+    44	        returns (bytes32);
+    45	
+    46	    function setIsRootRatifiedWithSig(
+    47	        address maker,
+    48	        bytes32 root,
+    49	        uint256 height,
+    50	        bool newIsRootRatified,
+    51	        uint128 nonce,
+    52	        uint256 deadline,
+    53	        uint8 v,
+    54	        bytes32 r,
+    55	        bytes32 s
+    56	    ) external returns (bytes32);
+    57	
+    58	    /// GETTERS ///
+    59	    function DOMAIN_SEPARATOR() external view returns (bytes32);
+    60	
+    61	    function isRootRatified(address maker, bytes32 root) external view returns (bool);
+    62	    function rootNonce(address maker, bytes32 root) external view returns (uint128);
+    63	
+    64	    /// STORAGE GETTERS ///
+    65	    function ratification(address maker, bytes32 root) external view returns (bool isRootRatified, uint128 rootNonce);
+    66	}
+
+================================================================================
+FILE: src/libraries/MathLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {ErrorsLib} from "./ErrorsLib.sol";
+     6	
+     7	library MathLib {
+     8	    /// @dev Returns (x * y) / d rounded down.
+     9	    function mulDivDown(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+    10	        return (x * y) / d;
+    11	    }
+    12	
+    13	    /// @dev Returns (x * y) / d rounded up.
+    14	    function mulDivUp(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+    15	        return (x * y + (d - 1)) / d;
+    16	    }
+    17	
+    18	    /// @dev Returns max(0, x - y).
+    19	    function zeroFloorSub(uint256 x, uint256 y) internal pure returns (uint256 z) {
+    20	        assembly {
+    21	            z := mul(gt(x, y), sub(x, y))
+    22	        }
+    23	    }
+    24	
+    25	    /// @dev Casts from uint256 to uint40, reverting if input number is too large.
+    26	    function toUint40(uint256 x) internal pure returns (uint40) {
+    27	        require(x <= type(uint40).max, ErrorsLib.CastOverflow());
+    28	        // forge-lint: disable-next-item(unsafe-typecast) safe because x <= type(uint40).max.
+    29	        return uint40(x);
+    30	    }
+    31	
+    32	    /// @dev Casts from uint256 to uint48, reverting if input number is too large.
+    33	    function toUint48(uint256 x) internal pure returns (uint48) {
+    34	        require(x <= type(uint48).max, ErrorsLib.CastOverflow());
+    35	        // forge-lint: disable-next-item(unsafe-typecast) safe because x <= type(uint48).max.
+    36	        return uint48(x);
+    37	    }
+    38	
+    39	    /// @dev Casts from uint256 to uint64, reverting if input number is too large.
+    40	    function toUint64(uint256 x) internal pure returns (uint64) {
+    41	        require(x <= type(uint64).max, ErrorsLib.CastOverflow());
+    42	        // forge-lint: disable-next-item(unsafe-typecast) safe because x <= type(uint64).max.
+    43	        return uint64(x);
+    44	    }
+    45	
+    46	    /// @dev Casts from uint256 to uint128, reverting if input number is too large.
+    47	    function toUint128(uint256 x) internal pure returns (uint128) {
+    48	        require(x <= type(uint128).max, ErrorsLib.CastOverflow());
+    49	        // forge-lint: disable-next-item(unsafe-typecast) safe because x <= type(uint128).max.
+    50	        return uint128(x);
+    51	    }
+    52	
+    53	    /// @dev Casts from int256 to uint256, reverting if input number is negative.
+    54	    function toUint256(int256 x) internal pure returns (uint256) {
+    55	        require(x >= 0, ErrorsLib.CastOverflow());
+    56	        // forge-lint: disable-next-item(unsafe-typecast) safe because x >= 0.
+    57	        return uint256(x);
+    58	    }
+    59	
+    60	    /// @dev Returns min(x, y).
+    61	    function min(uint256 x, uint256 y) internal pure returns (uint256 z) {
+    62	        assembly {
+    63	            z := xor(x, mul(xor(x, y), lt(y, x)))
+    64	        }
+    65	    }
+    66	}
+
+================================================================================
+FILE: src/libraries/SafeERC20Lib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {IERC20} from "../interfaces/IERC20.sol";
+     6	import {ErrorsLib} from "./ErrorsLib.sol";
+     7	
+     8	library SafeERC20Lib {
+     9	    function safeTransfer(address token, address to, uint256 value) internal {
+    10	        require(token.code.length > 0, ErrorsLib.NoCode());
+    11	
+    12	        (bool success, bytes memory returndata) = token.call(abi.encodeCall(IERC20.transfer, (to, value)));
+    13	        require(success, ErrorsLib.TransferReverted());
+    14	        require(returndata.length == 0 || abi.decode(returndata, (bool)), ErrorsLib.TransferReturnedFalse());
+    15	    }
+    16	
+    17	    function safeTransferFrom(address token, address from, address to, uint256 value) internal {
+    18	        require(token.code.length > 0, ErrorsLib.NoCode());
+    19	
+    20	        (bool success, bytes memory returndata) = token.call(abi.encodeCall(IERC20.transferFrom, (from, to, value)));
+    21	        require(success, ErrorsLib.TransferFromReverted());
+    22	        require(returndata.length == 0 || abi.decode(returndata, (bool)), ErrorsLib.TransferFromReturnedFalse());
+    23	    }
+    24	
+    25	    function safeApprove(address token, address spender, uint256 value) internal {
+    26	        require(token.code.length > 0, ErrorsLib.NoCode());
+    27	
+    28	        (bool success, bytes memory returndata) = token.call(abi.encodeCall(IERC20.approve, (spender, value)));
+    29	        require(success, ErrorsLib.ApproveReverted());
+    30	        require(returndata.length == 0 || abi.decode(returndata, (bool)), ErrorsLib.ApproveReturnedFalse());
+    31	    }
+    32	
+    33	    /// @dev Skips the approval when the current allowance is already at least 2^95 - 1 (some tokens like COMP and UNI have a max allowance of type(uint96).max).
+    34	    /// @dev Resets to 0 before re-approving to support USDT-like tokens.
+    35	    function forceApproveMax(address token, address spender) internal {
+    36	        if (IERC20(token).allowance(address(this), spender) >= type(uint96).max / 2) return;
+    37	        safeApprove(token, spender, 0);
+    38	        safeApprove(token, spender, type(uint256).max);
+    39	    }
+    40	}
+
+================================================================================
+FILE: src/libraries/ConstantsLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	uint256 constant WAD = 1e18;
+     6	bytes32 constant DOMAIN_TYPEHASH = keccak256("EIP712Domain(uint256 chainId,address verifyingContract)");
+     7	bytes32 constant PERMIT_TYPEHASH =
+     8	    keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
+     9	uint256 constant MAX_MAX_RATE = 200e16 / uint256(365 days); // 200% APR
+    10	uint256 constant MAX_PERFORMANCE_FEE = 0.5e18; // 50%
+    11	uint256 constant MAX_MANAGEMENT_FEE = 0.05e18 / uint256(365 days); // 5%
+    12	uint256 constant MAX_FORCE_DEALLOCATE_PENALTY = 0.02e18; // 2%
+
+================================================================================
+FILE: test/MidnightAdapterTest.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import "../lib/forge-std/src/Test.sol";
+     6	import {Vm} from "../lib/forge-std/src/Vm.sol";
+     7	import {MidnightAdapterFactory} from "../src/adapters/midnight/MidnightAdapterFactory.sol";
+     8	import {MidnightAdapter} from "../src/adapters/midnight/MidnightAdapter.sol";
+     9	import {ERC20Mock} from "./mocks/ERC20Mock.sol";
+    10	import {newTokenOfType} from "./mocks/TokenMocks.sol";
+    11	import {SafeERC20Lib} from "../src/libraries/SafeERC20Lib.sol";
+    12	import {OracleMock} from "../lib/morpho-blue/test/mocks/OracleMock.sol";
+    13	import {VaultV2Mock} from "./mocks/VaultV2Mock.sol";
+    14	import {AdapterMock} from "./mocks/AdapterMock.sol";
+    15	import {IERC20} from "../src/interfaces/IERC20.sol";
+    16	import {IAdapter} from "../src/interfaces/IAdapter.sol";
+    17	import {
+    18	    IMidnightAdapter,
+    19	    IMidnightAdapterBase,
+    20	    MarketData
+    21	} from "../src/adapters/midnight/interfaces/IMidnightAdapter.sol";
+    22	import {
+    23	    IMidnightAdapterPriceRatifierV1
+    24	} from "../src/adapters/midnight/ratifiers/interfaces/IMidnightAdapterPriceRatifierV1.sol";
+    25	import {IVaultV2} from "../src/interfaces/IVaultV2.sol";
+    26	import {IVaultV2Factory} from "../src/interfaces/IVaultV2Factory.sol";
+    27	import {ISendSharesGate} from "../src/interfaces/IGate.sol";
+    28	import {ErrorsLib} from "../src/libraries/ErrorsLib.sol";
+    29	import {IMidnightAdapterFactory} from "../src/adapters/midnight/interfaces/IMidnightAdapterFactory.sol";
+    30	import {MathLib} from "../src/libraries/MathLib.sol";
+    31	import {WAD} from "../src/libraries/ConstantsLib.sol";
+    32	import {IMidnight, Offer, Market, CollateralParams} from "../lib/midnight/src/interfaces/IMidnight.sol";
+    33	import {HashLib} from "../lib/midnight/src/ratifiers/libraries/HashLib.sol";
+    34	import {TickLib, MAX_TICK} from "../lib/midnight/src/libraries/TickLib.sol";
+    35	import {IdLib} from "../lib/midnight/src/libraries/IdLib.sol";
+    36	import {stdStorage, StdStorage} from "../lib/forge-std/src/Test.sol";
+    37	import {ORACLE_PRICE_SCALE} from "../lib/morpho-blue/src/libraries/ConstantsLib.sol";
+    38	import {
+    39	    CALLBACK_SUCCESS,
+    40	    DEFAULT_TICK_SPACING,
+    41	    MAX_CONTINUOUS_FEE,
+    42	    MAX_SETTLEMENT_FEE_0_DAYS,
+    43	    CBP
+    44	} from "../lib/midnight/src/libraries/ConstantsLib.sol";
+    45	import {TakeAmountsLib} from "../lib/midnight/src/periphery/libraries/TakeAmountsLib.sol";
+    46	import {IKRCompatibleEnterGate} from "../src/adapters/midnight/gates/IKRCompatibleEnterGate.sol";
+    47	import {IKRCompatibleEnterGateFactory} from "../src/adapters/midnight/gates/IKRCompatibleEnterGateFactory.sol";
+    48	import {IIKRCompatibleEnterGate} from "../src/adapters/midnight/gates/interfaces/IIKRCompatibleEnterGate.sol";
+    49	import {IWhitelistReceiveSharesGate} from "../src/periphery/gates/interfaces/IWhitelistReceiveSharesGate.sol";
+    50	import {EnterGateMock} from "./mocks/EnterGateMock.sol";
+    51	import {IWhitelistEnterSubGate} from "../src/adapters/midnight/gates/interfaces/IWhitelistEnterSubGate.sol";
+    52	import {IEnterSubGate} from "../src/adapters/midnight/gates/interfaces/IEnterSubGate.sol";
+    53	
+    54	contract ExtraAssetsAdapter is IAdapter {
+    55	    uint256 public realAssets;
+    56	
+    57	    function setRealAssets(uint256 newRealAssets) external {
+    58	        realAssets = newRealAssets;
+    59	    }
+    60	
+    61	    function allocate(bytes memory, uint256, bytes4, address) external pure returns (bytes32[] memory, int256) {
+    62	        return (new bytes32[](0), 0);
+    63	    }
+    64	
+    65	    function deallocate(bytes memory, uint256, bytes4, address) external pure returns (bytes32[] memory, int256) {
+    66	        return (new bytes32[](0), 0);
+    67	    }
+    68	}
+    69	
+    70	contract NestedWithdrawAdapter is IAdapter {
+    71	    VaultV2Mock internal immutable vault;
+    72	    IAdapter internal immutable targetAdapter;
+    73	    Market internal market;
+    74	    uint256 internal immutable nestedAssets;
+    75	
+    76	    constructor(VaultV2Mock vault_, IAdapter targetAdapter_, Market memory market_, uint256 nestedAssets_) {
+    77	        vault = vault_;
+    78	        targetAdapter = targetAdapter_;
+    79	        market = market_;
+    80	        nestedAssets = nestedAssets_;
+    81	        SafeERC20Lib.safeApprove(address(vault_.asset()), address(vault_), type(uint256).max);
+    82	    }
+    83	
+    84	    function allocate(bytes memory, uint256, bytes4, address) external pure returns (bytes32[] memory, int256) {
+    85	        return (new bytes32[](0), 0);
+    86	    }
+    87	
+    88	    function deallocate(bytes memory, uint256, bytes4, address) external returns (bytes32[] memory, int256) {
+    89	        require(msg.sender == address(vault));
+    90	        vault.deallocate(address(targetAdapter), abi.encode(market), nestedAssets);
+    91	        return (new bytes32[](0), 0);
+    92	    }
+    93	
+    94	    function realAssets() external pure returns (uint256) {
+    95	        return 0;
+    96	    }
+    97	}
+    98	
+    99	/// @notice Returns a value other than CALLBACK_SUCCESS.
+   100	contract GarbageSubRatifier {
+   101	    function isRatified(Offer memory, bytes memory, address) external pure returns (bytes32) {
+   102	        return bytes32(uint256(1));
+   103	    }
+   104	}
+   105	
+   106	contract SaleCallback {
+   107	    struct Action {
+   108	        address target;
+   109	        bytes data;
+   110	        bytes4 expectedRevert;
+   111	    }
+   112	
+   113	    address internal immutable midnight;
+   114	    Action[] internal actions;
+   115	
+   116	    constructor(address midnight_, address token, address vault) {
+   117	        midnight = midnight_;
+   118	        SafeERC20Lib.safeApprove(token, midnight_, type(uint256).max);
+   119	        SafeERC20Lib.safeApprove(token, vault, type(uint256).max);
+   120	        IMidnight(midnight_).setIsAuthorized(msg.sender, true, address(this));
+   121	    }
+   122	
+   123	    function push(address target, bytes memory data, bytes4 expectedRevert) external {
+   124	        actions.push(Action(target, data, expectedRevert));
+   125	    }
+   126	
+   127	    function onBuy(bytes32, Market memory, uint256, uint256, uint256, address, bytes memory)
+   128	        external
+   129	        returns (bytes32)
+   130	    {
+   131	        require(msg.sender == midnight);
+   132	        for (uint256 i; i < actions.length; i++) {
+   133	            Action storage action = actions[i];
+   134	            (bool success, bytes memory result) = action.target.call(action.data);
+   135	            if (action.expectedRevert == bytes4(0)) {
+   136	                if (!success) {
+   137	                    assembly ("memory-safe") {
+   138	                        revert(add(result, 32), mload(result))
+   139	                    }
+   140	                }
+   141	            } else {
+   142	                require(!success, "expected callback action to revert");
+   143	                require(result.length >= 4 && bytes4(result) == action.expectedRevert, "wrong callback revert");
+   144	            }
+   145	        }
+   146	        return CALLBACK_SUCCESS;
+   147	    }
+   148	}
+   149	
+   150	/// @notice Loan token with a transferFrom hook. Once armed, its first transferFrom tries to buy credit in another market for a given buyer.
+   151	contract HookedToken is ERC20Mock {
+   152	    IMidnight internal immutable midnight;
+   153	    bytes internal attackData;
+   154	    bool public attackAttempted;
+   155	    bytes4 public attackRevert;
+   156	
+   157	    constructor(address midnight_, address token) ERC20Mock(18) {
+   158	        midnight = IMidnight(midnight_);
+   159	        SafeERC20Lib.safeApprove(token, midnight_, type(uint256).max);
+   160	    }
+   161	
+   162	    function setAttack(bytes memory data) external {
+   163	        attackData = data;
+   164	    }
+   165	
+   166	    function transferFrom(address from, address to, uint256 value) public override returns (bool) {
+   167	        if (attackData.length > 0 && !attackAttempted) {
+   168	            attackAttempted = true;
+   169	            (Offer memory sellOffer, uint256 units, address buyer) = abi.decode(attackData, (Offer, uint256, address));
+   170	            try midnight.take(sellOffer, "", units, buyer, address(0), address(0), "") {}
+   171	            catch (bytes memory reason) {
+   172	                attackRevert = bytes4(reason);
+   173	            }
+   174	        }
+   175	        return super.transferFrom(from, to, value);
+   176	    }
+   177	}
+   178	
+   179	contract MidnightAdapterTest is Test {
+   180	    using stdStorage for StdStorage;
+   181	    using MathLib for uint256;
+   182	
+   183	    IMidnight internal midnight;
+   184	    IMidnightAdapterFactory internal factory;
+   185	    IMidnightAdapter internal adapter;
+   186	    IMidnightAdapterPriceRatifierV1 internal priceRatifier;
+   187	    VaultV2Mock internal parentVault;
+   188	    IVaultV2 internal realVault;
+   189	    IERC20 internal loanToken;
+   190	    IERC20 internal rewardToken;
+   191	    uint256 internal loanTokenType;
+   192	    address internal owner;
+   193	    address internal curator;
+   194	    address internal signerAllocator;
+   195	    address internal taker;
+   196	    address internal recipient;
+   197	    address internal tradingFeeRecipient = makeAddr("tradingFeeRecipient");
+   198	    CollateralParams[] internal storedCollaterals;
+   199	    CollateralParams[] internal storedSingleCollateral;
+   200	    ExtraAssetsAdapter internal extraAssetsAdapter;
+   201	
+   202	    Offer storedOffer;
+   203	
+   204	    uint256 internal constant MIN_TEST_ASSETS = 10;
+   205	    uint256 internal constant MAX_TEST_ASSETS = 1e24;
+   206	
+   207	    uint256[] internal allDurations = [1 days, 7 days, 30 days, 90 days, 180 days];
+   208	    uint256 internal discountTick = TickLib.priceToTick(0.95e18, DEFAULT_TICK_SPACING);
+   209	
+   210	    function setUp() public virtual {
+   211	        vm.setEvmVersion("osaka");
+   212	        owner = makeAddr("owner");
+   213	        curator = makeAddr("curator");
+   214	        signerAllocator = makeAddr("signerAllocator");
+   215	
+   216	        recipient = makeAddr("recipient");
+   217	        taker = makeAddr("taker");
+   218	
+   219	        // Deployed from the artifact so the test unit does not compile Midnight (see foundry.toml).
+   220	        midnight = IMidnight(deployCode("Midnight.sol:Midnight"));
+   221	        midnight.enableLltv(1e18);
+   222	        midnight.enableLiquidationCursor(0.25e18);
+   223	        midnight.setFeeSetter(address(this));
+   224	
+   225	        loanTokenType = vm.envOr("TOKEN_TYPE", uint256(0));
+   226	        loanToken = newTokenOfType(loanTokenType, 18);
+   227	        rewardToken = IERC20(address(new ERC20Mock(18)));
+   228	
+   229	        parentVault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
+   230	
+   231	        factory = new MidnightAdapterFactory(address(midnight));
+   232	        adapter =
+   233	            IMidnightAdapter(factory.createMidnightAdapter(address(parentVault), allDurations, address(0), bytes32(0)));
+   234	        disableDurationCaps(adapter);
+   235	        setUpMaxTtm(type(uint32).max);
+   236	        // Sales below face value are blocked by default. Tests of the limit itself set it back.
+   237	        setMaxNetSellRate(type(uint64).max);
+   238	        // Sales with a shortfall are blocked by default. Tests of the limit itself set it back.
+   239	        setShortfallAllowance(type(uint128).max);
+   240	
+   241	        priceRatifier = IMidnightAdapterPriceRatifierV1(
+   242	            deployCode("MidnightAdapterPriceRatifierV1.sol:MidnightAdapterPriceRatifierV1")
+   243	        );
+   244	        addSubRatifier(adapter, address(priceRatifier));
+   245	
+   246	        address collToken0 = address(new ERC20Mock(18));
+   247	        address collToken1 = address(new ERC20Mock(18));
+   248	        address oracle0 = address(new OracleMock());
+   249	        address oracle1 = address(new OracleMock());
+   250	
+   251	        // Ensure collateral tokens are sorted ascending by address
+   252	        if (collToken0 > collToken1) {
+   253	            (collToken0, collToken1) = (collToken1, collToken0);
+   254	            (oracle0, oracle1) = (oracle1, oracle0);
+   255	        }
+   256	
+   257	        storedCollaterals.push(
+   258	            CollateralParams({token: collToken0, lltv: 1e18, liquidationCursor: 0.25e18, oracle: oracle0})
+   259	        );
+   260	        storedCollaterals.push(
+   261	            CollateralParams({token: collToken1, lltv: 1e18, liquidationCursor: 0.25e18, oracle: oracle1})
+   262	        );
+   263	
+   264	        OracleMock(storedCollaterals[0].oracle).setPrice(ORACLE_PRICE_SCALE);
+   265	        OracleMock(storedCollaterals[1].oracle).setPrice(ORACLE_PRICE_SCALE);
+   266	
+   267	        storedSingleCollateral.push(storedCollaterals[0]);
+   268	
+   269	        uint256 maturity = vm.getBlockTimestamp() + 200;
+   270	        storedOffer = Offer({
+   271	            market: Market({
+   272	                chainId: block.chainid,
+   273	                midnight: address(midnight),
+   274	                loanToken: address(loanToken),
+   275	                collateralParams: storedCollaterals,
+   276	                maturity: maturity,
+   277	                rcfThreshold: 0,
+   278	                enterGate: address(0),
+   279	                liquidatorGate: address(0)
+   280	            }),
+   281	            buy: true,
+   282	            maker: address(adapter),
+   283	            start: vm.getBlockTimestamp(),
+   284	            expiry: maturity,
+   285	            tick: MAX_TICK,
+   286	            group: bytes32(0),
+   287	            callback: address(adapter),
+   288	            callbackData: abi.encode(address(0), bytes("")),
+   289	            receiverIfMakerIsSeller: address(0),
+   290	            ratifier: address(adapter),
+   291	            reduceOnly: false,
+   292	            maxUnits: 0,
+   293	            maxAssets: 0,
+   294	            continuousFeeCap: type(uint256).max
+   295	        });
+   296	
+   297	        deal(address(loanToken), address(parentVault), 1_000_000e18);
+   298	
+   299	        vm.startPrank(taker);
+   300	        IERC20(storedCollaterals[0].token).approve(address(midnight), type(uint256).max);
+   301	        IERC20(storedCollaterals[1].token).approve(address(midnight), type(uint256).max);
+   302	        deal(storedCollaterals[0].token, taker, 1_000e18);
+   303	        deal(storedCollaterals[1].token, taker, 1_000e18);
+   304	        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), type(uint256).max);
+   305	        midnight.setIsAuthorized(address(this), true, taker);
+   306	        vm.stopPrank();
+   307	
+   308	        IERC20(storedCollaterals[0].token).approve(address(midnight), type(uint256).max);
+   309	        IERC20(storedCollaterals[1].token).approve(address(midnight), type(uint256).max);
+   310	        deal(storedCollaterals[0].token, address(this), 1_000_000e18);
+   311	        deal(storedCollaterals[1].token, address(this), 1_000_000e18);
+   312	
+   313	        // The test contract is the forceDeallocate caller: the adapter takes on its behalf and pulls the payment from it.
+   314	        midnight.setIsAuthorized(address(adapter), true, address(this));
+   315	        SafeERC20Lib.safeApprove(address(loanToken), address(adapter), type(uint256).max);
+   316	        parentVault.setBalanceOf(address(this), 1);
+   317	
+   318	        extraAssetsAdapter = new ExtraAssetsAdapter();
+   319	        address[] memory _adapters = new address[](2);
+   320	        _adapters[0] = address(adapter);
+   321	        _adapters[1] = address(extraAssetsAdapter);
+   322	        parentVault.setAdapters(_adapters);
+   323	        parentVault.setAdaptersLength(2);
+   324	    }
+   325	
+   326	    /* EMPTY ADAPTER */
+   327	
+   328	    function testEmptyAdapter() public {
+   329	        assertEq(adapter.realAssets(), 0, "realAssets");
+   330	        assertEq(adapter.marketIdsLength(), 0, "marketIdsLength");
+   331	        assertEq(adapter.MAX_MARKETS(), 250, "MAX_MARKETS");
+   332	        assertEq(adapter.MAX_DURATIONS(), 8, "MAX_DURATIONS");
+   333	        skip(100);
+   334	        assertEq(adapter.realAssets(), 0, "realAssets after time passes");
+   335	    }
+   336	
+   337	    /* GETTERS */
+   338	
+   339	    function testGetEmptyData(bytes32 marketId) public view {
+   340	        MarketData memory marketData = adapter.marketData(marketId);
+   341	        assertEq(marketData.netCredit, 0, "market netCredit");
+   342	        assertEq(marketData.netRate, 0, "rate");
+   343	        assertEq(marketData.maturity, 0, "maturity");
+   344	        assertEq(marketData.index, 0, "index");
+   345	        assertEq(midnight.lossFactor(marketId), 0, "no bad debt");
+   346	        assertFalse(marketData.forceSellable, "forceSellable");
+   347	        assertFalse(marketData.forceRemoved, "forceRemoved");
+   348	    }
+   349	
+   350	    function testGetMarketData() public {
+   351	        Offer memory first = buy(1 days, 1e18);
+   352	        uint256 balanceBefore = loanToken.balanceOf(address(parentVault));
+   353	        Offer memory second = buy(7 days, 1e18, discountTick);
+   354	        uint256 paidAssets = balanceBefore - loanToken.balanceOf(address(parentVault));
+   355	
+   356	        MarketData memory marketData = adapter.marketData(_marketId(second.market));
+   357	        assertEq(marketData.netCredit, second.maxUnits, "netCredit");
+   358	        assertEq(marketData.netRate, (second.maxUnits - paidAssets) * 1e18 / (paidAssets * 7 days), "rate");
+   359	        assertEq(marketData.maturity, second.market.maturity, "maturity");
+   360	        assertEq(marketData.index, 1, "index");
+   361	
+   362	        sell(first.market, 1e18);
+   363	        assertEq(adapter.marketData(_marketId(second.market)).index, 0, "updated index");
+   364	    }
+   365	
+   366	    /* TIMELOCKS */
+   367	
+   368	    function testSubmit(address caller) public {
+   369	        vm.assume(caller != curator);
+   370	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient));
+   371	
+   372	        vm.prank(caller);
+   373	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   374	        adapter.submit(data);
+   375	
+   376	        vm.expectEmit(address(adapter));
+   377	        emit IMidnightAdapterBase.Submit(IMidnightAdapterBase.setSkimRecipient.selector, data, block.timestamp);
+   378	        vm.prank(curator);
+   379	        adapter.submit(data);
+   380	        assertEq(adapter.executableAt(data), block.timestamp, "executableAt");
+   381	
+   382	        vm.prank(curator);
+   383	        vm.expectRevert(IMidnightAdapterBase.DataAlreadyPending.selector);
+   384	        adapter.submit(data);
+   385	    }
+   386	
+   387	    function testSubmitDataTooLong(bytes memory padding) public {
+   388	        vm.assume(padding.length > 0);
+   389	        bytes memory data =
+   390	            bytes.concat(abi.encodeCall(IMidnightAdapterBase.increaseTimelock, (bytes4(0), 1 days)), padding);
+   391	
+   392	        vm.prank(curator);
+   393	        vm.expectRevert(IMidnightAdapterBase.DataTooLong.selector);
+   394	        adapter.submit(data);
+   395	    }
+   396	
+   397	    function testSubmitMaxDataLength() public {
+   398	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.increaseTimelock, (bytes4(0), 1 days));
+   399	        assertEq(data.length, 68, "length");
+   400	
+   401	        vm.prank(curator);
+   402	        adapter.submit(data);
+   403	        assertEq(adapter.executableAt(data), block.timestamp, "executableAt");
+   404	    }
+   405	
+   406	    function testRevoke(address caller) public {
+   407	        address sentinel = makeAddr("timelockSentinel");
+   408	        stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(sentinel).checked_write(true);
+   409	        vm.assume(caller != curator && !parentVault.isSentinel(caller));
+   410	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient));
+   411	
+   412	        vm.prank(sentinel);
+   413	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   414	        adapter.revoke(data);
+   415	
+   416	        vm.prank(curator);
+   417	        adapter.submit(data);
+   418	
+   419	        vm.prank(caller);
+   420	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   421	        adapter.revoke(data);
+   422	
+   423	        uint256 snapshot = vm.snapshotState();
+   424	        vm.expectEmit(address(adapter));
+   425	        emit IMidnightAdapterBase.Revoke(curator, IMidnightAdapterBase.setSkimRecipient.selector, data);
+   426	        vm.prank(curator);
+   427	        adapter.revoke(data);
+   428	        assertEq(adapter.executableAt(data), 0, "revoked by curator");
+   429	
+   430	        vm.revertToStateAndDelete(snapshot);
+   431	        vm.expectEmit(address(adapter));
+   432	        emit IMidnightAdapterBase.Revoke(sentinel, IMidnightAdapterBase.setSkimRecipient.selector, data);
+   433	        vm.prank(sentinel);
+   434	        adapter.revoke(data);
+   435	        assertEq(adapter.executableAt(data), 0, "revoked by sentinel");
+   436	    }
+   437	
+   438	    function testIncreaseAndDecreaseTimelock(uint256 oldDuration, uint256 newDuration) public {
+   439	        oldDuration = bound(oldDuration, 1, 3650 days);
+   440	        newDuration = bound(newDuration, 0, oldDuration);
+   441	        bytes4 selector = IMidnightAdapterBase.setSkimRecipient.selector;
+   442	
+   443	        bytes memory increaseData = abi.encodeCall(IMidnightAdapterBase.increaseTimelock, (selector, oldDuration));
+   444	        vm.prank(curator);
+   445	        adapter.submit(increaseData);
+   446	        vm.expectEmit(address(adapter));
+   447	        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.increaseTimelock.selector, increaseData);
+   448	        vm.expectEmit(address(adapter));
+   449	        emit IMidnightAdapterBase.IncreaseTimelock(selector, oldDuration);
+   450	        adapter.increaseTimelock(selector, oldDuration);
+   451	        assertEq(adapter.timelock(selector), oldDuration, "increased timelock");
+   452	
+   453	        bytes memory invalidIncreaseData =
+   454	            abi.encodeCall(IMidnightAdapterBase.increaseTimelock, (selector, oldDuration - 1));
+   455	        vm.prank(curator);
+   456	        adapter.submit(invalidIncreaseData);
+   457	        vm.expectRevert(IMidnightAdapterBase.TimelockNotIncreasing.selector);
+   458	        adapter.increaseTimelock(selector, oldDuration - 1);
+   459	
+   460	        bytes memory invalidDecreaseData =
+   461	            abi.encodeCall(IMidnightAdapterBase.decreaseTimelock, (selector, oldDuration + 1));
+   462	        vm.prank(curator);
+   463	        adapter.submit(invalidDecreaseData);
+   464	        assertEq(adapter.executableAt(invalidDecreaseData), block.timestamp + oldDuration, "invalid decrease delay");
+   465	        skip(oldDuration);
+   466	        vm.expectRevert(IMidnightAdapterBase.TimelockNotDecreasing.selector);
+   467	        adapter.decreaseTimelock(selector, oldDuration + 1);
+   468	
+   469	        bytes memory decreaseData = abi.encodeCall(IMidnightAdapterBase.decreaseTimelock, (selector, newDuration));
+   470	        vm.prank(curator);
+   471	        adapter.submit(decreaseData);
+   472	        assertEq(adapter.executableAt(decreaseData), vm.getBlockTimestamp() + oldDuration, "decrease delay");
+   473	        skip(oldDuration);
+   474	        vm.expectEmit(address(adapter));
+   475	        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.decreaseTimelock.selector, decreaseData);
+   476	        vm.expectEmit(address(adapter));
+   477	        emit IMidnightAdapterBase.DecreaseTimelock(selector, newDuration);
+   478	        adapter.decreaseTimelock(selector, newDuration);
+   479	        assertEq(adapter.timelock(selector), newDuration, "decreased timelock");
+   480	    }
+   481	
+   482	    function testCannotSetDecreaseTimelock() public {
+   483	        bytes4 selector = IMidnightAdapterBase.decreaseTimelock.selector;
+   484	        bytes memory increaseData = abi.encodeCall(IMidnightAdapterBase.increaseTimelock, (selector, 1 days));
+   485	        vm.prank(curator);
+   486	        adapter.submit(increaseData);
+   487	        vm.expectRevert(IMidnightAdapterBase.AutomaticallyTimelocked.selector);
+   488	        adapter.increaseTimelock(selector, 1 days);
+   489	
+   490	        bytes memory decreaseData = abi.encodeCall(IMidnightAdapterBase.decreaseTimelock, (selector, 0));
+   491	        vm.prank(curator);
+   492	        adapter.submit(decreaseData);
+   493	        vm.expectRevert(IMidnightAdapterBase.AutomaticallyTimelocked.selector);
+   494	        adapter.decreaseTimelock(selector, 0);
+   495	
+   496	        assertEq(adapter.timelock(selector), 0, "decreaseTimelock timelock");
+   497	    }
+   498	
+   499	    function testTimelockedCall(uint256 duration) public {
+   500	        duration = bound(duration, 1, 3650 days);
+   501	        submitTimelock(IMidnightAdapterBase.setSkimRecipient.selector, duration);
+   502	
+   503	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient));
+   504	        vm.prank(curator);
+   505	        adapter.submit(data);
+   506	
+   507	        skip(duration - 1);
+   508	        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
+   509	        adapter.setSkimRecipient(recipient);
+   510	
+   511	        skip(1);
+   512	        vm.expectEmit(address(adapter));
+   513	        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.setSkimRecipient.selector, data);
+   514	        adapter.setSkimRecipient(recipient);
+   515	        assertEq(adapter.skimRecipient(), recipient, "skimRecipient");
+   516	        assertEq(adapter.executableAt(data), 0, "executableAt");
+   517	
+   518	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   519	        adapter.setSkimRecipient(recipient);
+   520	    }
+   521	
+   522	    function testAbdicate() public {
+   523	        bytes4 selector = IMidnightAdapterBase.setSkimRecipient.selector;
+   524	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   525	        adapter.abdicate(selector);
+   526	
+   527	        bytes memory abdicateData = abi.encodeCall(IMidnightAdapterBase.abdicate, (selector));
+   528	        vm.prank(curator);
+   529	        adapter.submit(abdicateData);
+   530	        vm.expectEmit(address(adapter));
+   531	        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.abdicate.selector, abdicateData);
+   532	        vm.expectEmit(address(adapter));
+   533	        emit IMidnightAdapterBase.Abdicate(selector);
+   534	        adapter.abdicate(selector);
+   535	        assertTrue(adapter.abdicated(selector), "abdicated");
+   536	
+   537	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient));
+   538	        vm.prank(curator);
+   539	        adapter.submit(data);
+   540	        vm.expectRevert(IMidnightAdapterBase.Abdicated.selector);
+   541	        adapter.setSkimRecipient(recipient);
+   542	    }
+   543	
+   544	    function testMinNetBuyRateDirections(uint128 low, uint128 high) public {
+   545	        if (low > high) (low, high) = (high, low);
+   546	        setMinNetBuyRate(low);
+   547	        vm.expectEmit(address(adapter));
+   548	        emit IMidnightAdapterBase.IncreaseMinNetBuyRate(high);
+   549	        vm.prank(curator);
+   550	        adapter.increaseMinNetBuyRate(high);
+   551	        assertEq(adapter.minNetBuyRate(), high);
+   552	        vm.prank(curator);
+   553	        adapter.increaseMinNetBuyRate(high);
+   554	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.decreaseMinNetBuyRate, (low));
+   555	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   556	        vm.prank(curator);
+   557	        adapter.decreaseMinNetBuyRate(low);
+   558	        submitTimelock(IMidnightAdapterBase.decreaseMinNetBuyRate.selector, 1 days);
+   559	        vm.prank(curator);
+   560	        adapter.submit(data);
+   561	        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
+   562	        adapter.decreaseMinNetBuyRate(low);
+   563	        skip(1 days);
+   564	        vm.expectEmit(address(adapter));
+   565	        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.decreaseMinNetBuyRate.selector, data);
+   566	        vm.expectEmit(address(adapter));
+   567	        emit IMidnightAdapterBase.DecreaseMinNetBuyRate(low);
+   568	        adapter.decreaseMinNetBuyRate(low);
+   569	        assertEq(adapter.minNetBuyRate(), low);
+   570	    }
+   571	
+   572	    function testMinNetBuyRateMonotonic() public {
+   573	        setMinNetBuyRate(1);
+   574	        vm.prank(curator);
+   575	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.decreaseMinNetBuyRate, (2)));
+   576	        vm.expectRevert(IMidnightAdapterBase.MinNetBuyRateTooHigh.selector);
+   577	        adapter.decreaseMinNetBuyRate(2);
+   578	        vm.expectRevert(IMidnightAdapterBase.MinNetBuyRateTooLow.selector);
+   579	        vm.prank(curator);
+   580	        adapter.increaseMinNetBuyRate(0);
+   581	    }
+   582	
+   583	    function testMinNetBuyRateNotAuthorized(address caller, bool sentinel) public {
+   584	        vm.assume(caller != curator);
+   585	        if (sentinel) {
+   586	            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(caller).checked_write(true);
+   587	        }
+   588	        setMinNetBuyRate(1);
+   589	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   590	        vm.prank(caller);
+   591	        adapter.increaseMinNetBuyRate(2);
+   592	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   593	        vm.prank(caller);
+   594	        adapter.increaseMinNetBuyRate(1);
+   595	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   596	        vm.prank(caller);
+   597	        adapter.decreaseMinNetBuyRate(0);
+   598	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   599	        vm.prank(caller);
+   600	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.decreaseMinNetBuyRate, (1)));
+   601	    }
+   602	
+   603	    function testMinNetBuyRateOverflow() public {
+   604	        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+   605	        vm.prank(curator);
+   606	        adapter.increaseMinNetBuyRate(uint256(type(uint128).max) + 1);
+   607	    }
+   608	
+   609	    function testShortfallAllowanceDirections(uint128 low, uint128 high) public {
+   610	        if (low > high) (low, high) = (high, low);
+   611	        uint256 delta = high - low;
+   612	        setShortfallAllowance(high);
+   613	        vm.expectEmit(address(adapter));
+   614	        emit IMidnightAdapterBase.DecreaseShortfallAllowance(low);
+   615	        vm.prank(curator);
+   616	        adapter.decreaseShortfallAllowance(delta);
+   617	        assertEq(adapter.shortfallAllowance(), low);
+   618	        vm.prank(curator);
+   619	        adapter.decreaseShortfallAllowance(0);
+   620	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.increaseShortfallAllowance, (delta));
+   621	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   622	        vm.prank(curator);
+   623	        adapter.increaseShortfallAllowance(delta);
+   624	        submitTimelock(IMidnightAdapterBase.increaseShortfallAllowance.selector, 1 days);
+   625	        vm.prank(curator);
+   626	        adapter.submit(data);
+   627	        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
+   628	        adapter.increaseShortfallAllowance(delta);
+   629	        skip(1 days);
+   630	        vm.expectEmit(address(adapter));
+   631	        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.increaseShortfallAllowance.selector, data);
+   632	        vm.expectEmit(address(adapter));
+   633	        emit IMidnightAdapterBase.IncreaseShortfallAllowance(high);
+   634	        adapter.increaseShortfallAllowance(delta);
+   635	        assertEq(adapter.shortfallAllowance(), high);
+   636	    }
+   637	
+   638	    function testDecreaseShortfallAllowanceFloorsAtZero() public {
+   639	        setShortfallAllowance(1);
+   640	        vm.expectEmit(address(adapter));
+   641	        emit IMidnightAdapterBase.DecreaseShortfallAllowance(0);
+   642	        vm.prank(curator);
+   643	        adapter.decreaseShortfallAllowance(2);
+   644	        assertEq(adapter.shortfallAllowance(), 0);
+   645	    }
+   646	
+   647	    function testShortfallAllowanceNotAuthorized(address caller, bool sentinel) public {
+   648	        vm.assume(caller != curator);
+   649	        if (sentinel) {
+   650	            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(caller).checked_write(true);
+   651	        }
+   652	        setShortfallAllowance(1);
+   653	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   654	        vm.prank(caller);
+   655	        adapter.decreaseShortfallAllowance(0);
+   656	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   657	        vm.prank(caller);
+   658	        adapter.decreaseShortfallAllowance(1);
+   659	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   660	        vm.prank(caller);
+   661	        adapter.increaseShortfallAllowance(2);
+   662	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   663	        vm.prank(caller);
+   664	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseShortfallAllowance, (1)));
+   665	    }
+   666	
+   667	    function testShortfallAllowanceOverflow() public {
+   668	        vm.prank(curator);
+   669	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseShortfallAllowance, (1)));
+   670	        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+   671	        adapter.increaseShortfallAllowance(1);
+   672	    }
+   673	
+   674	    function testMaxNetSellRateDirections(uint128 low, uint128 high) public {
+   675	        if (low > high) (low, high) = (high, low);
+   676	        setMaxNetSellRate(high);
+   677	        vm.expectEmit(address(adapter));
+   678	        emit IMidnightAdapterBase.DecreaseMaxNetSellRate(low);
+   679	        vm.prank(curator);
+   680	        adapter.decreaseMaxNetSellRate(low);
+   681	        assertEq(adapter.maxNetSellRate(), low);
+   682	        vm.prank(curator);
+   683	        adapter.decreaseMaxNetSellRate(low);
+   684	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.increaseMaxNetSellRate, (high));
+   685	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   686	        vm.prank(curator);
+   687	        adapter.increaseMaxNetSellRate(high);
+   688	        submitTimelock(IMidnightAdapterBase.increaseMaxNetSellRate.selector, 1 days);
+   689	        vm.prank(curator);
+   690	        adapter.submit(data);
+   691	        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
+   692	        adapter.increaseMaxNetSellRate(high);
+   693	        skip(1 days);
+   694	        vm.expectEmit(address(adapter));
+   695	        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.increaseMaxNetSellRate.selector, data);
+   696	        vm.expectEmit(address(adapter));
+   697	        emit IMidnightAdapterBase.IncreaseMaxNetSellRate(high);
+   698	        adapter.increaseMaxNetSellRate(high);
+   699	        assertEq(adapter.maxNetSellRate(), high);
+   700	    }
+   701	
+   702	    function testMaxNetSellRateMonotonic() public {
+   703	        setMaxNetSellRate(1);
+   704	        vm.prank(curator);
+   705	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxNetSellRate, (0)));
+   706	        vm.expectRevert(IMidnightAdapterBase.MaxNetSellRateTooLow.selector);
+   707	        adapter.increaseMaxNetSellRate(0);
+   708	        vm.expectRevert(IMidnightAdapterBase.MaxNetSellRateTooHigh.selector);
+   709	        vm.prank(curator);
+   710	        adapter.decreaseMaxNetSellRate(2);
+   711	    }
+   712	
+   713	    function testMaxNetSellRateNotAuthorized(address caller, bool sentinel) public {
+   714	        vm.assume(caller != curator);
+   715	        if (sentinel) {
+   716	            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(caller).checked_write(true);
+   717	        }
+   718	        setMaxNetSellRate(1);
+   719	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   720	        vm.prank(caller);
+   721	        adapter.decreaseMaxNetSellRate(0);
+   722	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   723	        vm.prank(caller);
+   724	        adapter.decreaseMaxNetSellRate(1);
+   725	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   726	        vm.prank(caller);
+   727	        adapter.increaseMaxNetSellRate(2);
+   728	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   729	        vm.prank(caller);
+   730	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxNetSellRate, (1)));
+   731	    }
+   732	
+   733	    function testMaxNetSellRateOverflow() public {
+   734	        vm.prank(curator);
+   735	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxNetSellRate, (uint256(type(uint128).max) + 1)));
+   736	        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+   737	
+   738	        adapter.increaseMaxNetSellRate(uint256(type(uint128).max) + 1);
+   739	    }
+   740	
+   741	    function testMinForceSellPriceDirections(uint256 low, uint256 high, bytes32 marketId) public {
+   742	        if (low > high) (low, high) = (high, low);
+   743	        setMinForceSellPrice(marketId, low);
+   744	        vm.expectEmit(address(adapter));
+   745	        emit IMidnightAdapterBase.SetMinForceSellPrice(marketId, high);
+   746	        vm.prank(curator);
+   747	        adapter.setMinForceSellPrice(marketId, high);
+   748	        assertEq(adapter.marketData(marketId).minForceSellPrice, high);
+   749	        vm.prank(curator);
+   750	        adapter.setMinForceSellPrice(marketId, high);
+   751	        vm.expectEmit(address(adapter));
+   752	        emit IMidnightAdapterBase.SetMinForceSellPrice(marketId, low);
+   753	        vm.prank(curator);
+   754	        adapter.setMinForceSellPrice(marketId, low);
+   755	        assertEq(adapter.marketData(marketId).minForceSellPrice, low);
+   756	    }
+   757	
+   758	    function testMinForceSellPriceNotAuthorized(address caller, bool sentinel, bytes32 marketId) public {
+   759	        vm.assume(caller != curator);
+   760	        if (sentinel) {
+   761	            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(caller).checked_write(true);
+   762	        }
+   763	        setMinForceSellPrice(marketId, 1);
+   764	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   765	        vm.prank(caller);
+   766	        adapter.setMinForceSellPrice(marketId, 2);
+   767	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   768	        vm.prank(caller);
+   769	        adapter.setMinForceSellPrice(marketId, 1);
+   770	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   771	        vm.prank(caller);
+   772	        adapter.setMinForceSellPrice(marketId, 0);
+   773	    }
+   774	
+   775	    /* MULTICALL */
+   776	
+   777	    function testMulticall(uint128 allowanceDecrease, uint128 newMaxNetSellRate) public {
+   778	        setMaxNetSellRate(type(uint128).max);
+   779	        bytes[] memory data = new bytes[](2);
+   780	        data[0] = abi.encodeCall(IMidnightAdapterBase.decreaseShortfallAllowance, (allowanceDecrease));
+   781	        data[1] = abi.encodeCall(IMidnightAdapterBase.decreaseMaxNetSellRate, (newMaxNetSellRate));
+   782	
+   783	        vm.prank(curator);
+   784	        adapter.multicall(data);
+   785	
+   786	        assertEq(adapter.shortfallAllowance(), type(uint128).max - allowanceDecrease, "wrong shortfallAllowance");
+   787	        assertEq(adapter.maxNetSellRate(), newMaxNetSellRate, "wrong maxNetSellRate");
+   788	    }
+   789	
+   790	    function testMulticallFailing() public {
+   791	        bytes[] memory data = new bytes[](2);
+   792	        data[0] = abi.encodeCall(IMidnightAdapterBase.decreaseShortfallAllowance, (1));
+   793	        data[1] = abi.encodeCall(IMidnightAdapterBase.increaseMinNetBuyRate, (uint256(type(uint128).max) + 1));
+   794	        vm.prank(curator);
+   795	        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+   796	        adapter.multicall(data);
+   797	    }
+   798	
+   799	    function testMulticallEmpty() public {
+   800	        vm.prank(curator);
+   801	        adapter.multicall(new bytes[](0));
+   802	    }
+   803	
+   804	    function testMulticallTimelocked() public {
+   805	        bytes[] memory data = new bytes[](2);
+   806	        data[0] = abi.encodeCall(
+   807	            IMidnightAdapterBase.submit, (abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient)))
+   808	        );
+   809	        data[1] = abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient));
+   810	        vm.prank(curator);
+   811	        adapter.multicall(data);
+   812	        assertEq(adapter.skimRecipient(), recipient, "timelocked() reads the inner calldata");
+   813	    }
+   814	
+   815	    function testMulticallAllocator(address subRatifier, bytes32 group) public {
+   816	        bytes[] memory data = new bytes[](2);
+   817	        data[0] = abi.encodeCall(IMidnightAdapterBase.setIsSubRatifier, (subRatifier, true));
+   818	        data[1] = abi.encodeCall(IMidnightAdapterBase.setConsumed, (group, uint128(1)));
+   819	        vm.prank(signerAllocator);
+   820	        adapter.multicall(data);
+   821	        assertTrue(adapter.isSubRatifier(subRatifier), "msg.sender preserved");
+   822	        assertEq(midnight.consumed(address(adapter), group), 1, "consumed");
+   823	    }
+   824	
+   825	    /* SHORTFALL ALLOWANCE */
+   826	
+   827	    function testShortfallAllowanceBlocksShortfallSale() public {
+   828	        Offer memory offer = buy(30 days, 100e18, MAX_TICK / 2);
+   829	        skip(1 days);
+   830	        bytes32 marketId = _marketId(offer.market);
+   831	        uint256 netCredit = adapter.marketData(marketId).netCredit;
+   832	        uint256 tick = TickLib.priceToTick(0.45e18, DEFAULT_TICK_SPACING);
+   833	
+   834	        uint256 snapshot = vm.snapshotState();
+   835	        sellUnits(offer.market, 10e18, tick);
+   836	        uint256 shortfall = type(uint128).max - adapter.shortfallAllowance();
+   837	        assertGt(shortfall, 0, "sale has a shortfall");
+   838	        vm.revertToState(snapshot);
+   839	
+   840	        setShortfallAllowance(0);
+   841	        vm.expectRevert(IMidnightAdapterBase.ShortfallAllowanceExceeded.selector);
+   842	        sellUnits(offer.market, 10e18, tick);
+   843	        assertEq(adapter.marketData(marketId).netCredit, netCredit, "shortfall sale rejected");
+   844	
+   845	        setShortfallAllowance(shortfall - 1);
+   846	        vm.expectRevert(IMidnightAdapterBase.ShortfallAllowanceExceeded.selector);
+   847	        sellUnits(offer.market, 10e18, tick);
+   848	
+   849	        setShortfallAllowance(shortfall + 1);
+   850	        uint256 allowanceIncrease = shortfall * 2;
+   851	        vm.prank(curator);
+   852	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseShortfallAllowance, (allowanceIncrease)));
+   853	        sellUnits(offer.market, 10e18, tick);
+   854	        assertEq(adapter.marketData(marketId).netCredit, netCredit - 10e18, "shortfall sale accepted");
+   855	        assertEq(adapter.shortfallAllowance(), 1, "shortfall consumed");
+   856	
+   857	        vm.expectRevert(IMidnightAdapterBase.ShortfallAllowanceExceeded.selector);
+   858	        sellUnits(offer.market, 10e18, tick);
+   859	
+   860	        adapter.increaseShortfallAllowance(allowanceIncrease);
+   861	        assertEq(adapter.shortfallAllowance(), 1 + allowanceIncrease, "increase does not restore consumed allowance");
+   862	    }
+   863	
+   864	    /* FORCE SELLABLE. */
+   865	
+   866	    function testSetForceSellableNotTimelocked(address caller, bytes32 marketId) public {
+   867	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   868	        vm.prank(caller);
+   869	        adapter.setForceSellable(marketId);
+   870	    }
+   871	
+   872	    function testUnsetForceSellable(address caller, bytes32 marketId, bool sentinel) public {
+   873	        vm.assume(caller != curator && !parentVault.isSentinel(caller));
+   874	        setForceSellable(marketId);
+   875	
+   876	        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+   877	        vm.prank(caller);
+   878	        adapter.unsetForceSellable(marketId);
+   879	        assertTrue(adapter.marketData(marketId).forceSellable, "unauthorized caller cannot disable");
+   880	
+   881	        address authorizedCaller = curator;
+   882	        if (sentinel) {
+   883	            authorizedCaller = makeAddr("forceSellableSentinel");
+   884	            stdstore.target(address(parentVault))
+   885	                .sig("isSentinel(address)")
+   886	                .with_key(authorizedCaller)
+   887	                .checked_write(true);
+   888	        }
+   889	
+   890	        vm.expectEmit(address(adapter));
+   891	        emit IMidnightAdapterBase.UnsetForceSellable(authorizedCaller, marketId);
+   892	        vm.recordLogs();
+   893	        vm.prank(authorizedCaller);
+   894	        adapter.unsetForceSellable(marketId);
+   895	        Vm.Log[] memory logs = vm.getRecordedLogs();
+   896	        assertEq(logs.length, 1, "no Accept event");
+   897	        assertFalse(adapter.marketData(marketId).forceSellable, "setting updated");
+   898	    }
+   899	
+   900	    function testUnsetForceSellableWhenAbdicated(bytes32 marketId) public {
+   901	        setForceSellable(marketId);
+   902	
+   903	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.setForceSellable, (marketId));
+   904	        vm.prank(curator);
+   905	        adapter.submit(data);
+   906	
+   907	        bytes4 selector = IMidnightAdapterBase.setForceSellable.selector;
+   908	        vm.prank(curator);
+   909	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.abdicate, (selector)));
+   910	        adapter.abdicate(selector);
+   911	
+   912	        unsetForceSellable(marketId);
+   913	        assertFalse(adapter.marketData(marketId).forceSellable, "curator can disable");
+   914	
+   915	        vm.expectRevert(IMidnightAdapterBase.Abdicated.selector);
+   916	        adapter.setForceSellable(marketId);
+   917	    }
+   918	
+   919	    function testSetForceSellableRevokedOrAbdicated(bytes32 marketId, bool abdicate_) public {
+   920	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.setForceSellable, (marketId));
+   921	        vm.prank(curator);
+   922	        adapter.submit(data);
+   923	
+   924	        if (abdicate_) {
+   925	            bytes4 selector = IMidnightAdapterBase.setForceSellable.selector;
+   926	            vm.prank(curator);
+   927	            adapter.submit(abi.encodeCall(IMidnightAdapterBase.abdicate, (selector)));
+   928	            adapter.abdicate(selector);
+   929	            vm.expectRevert(IMidnightAdapterBase.Abdicated.selector);
+   930	        } else {
+   931	            vm.prank(curator);
+   932	            adapter.revoke(data);
+   933	            vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   934	        }
+   935	        adapter.setForceSellable(marketId);
+   936	        assertFalse(adapter.marketData(marketId).forceSellable);
+   937	    }
+   938	
+   939	    function testForceSellablePreservesMarketData(bool newForceSellable, uint256 newMinForceSellPrice) public {
+   940	        Offer memory first = buy(1 days, 1e18);
+   941	        Offer memory second = buy(7 days, 1e18, discountTick);
+   942	        bytes32 marketId = _marketId(second.market);
+   943	        setMinForceSellPrice(marketId, newMinForceSellPrice);
+   944	        MarketData memory before = adapter.marketData(marketId);
+   945	
+   946	        setForceSellable(marketId);
+   947	        if (!newForceSellable) unsetForceSellable(marketId);
+   948	        MarketData memory after_ = adapter.marketData(marketId);
+   949	        assertEq(after_.netCredit, before.netCredit, "netCredit unchanged");
+   950	        assertEq(after_.netRate, before.netRate, "rate unchanged");
+   951	        assertEq(after_.maturity, before.maturity, "maturity unchanged");
+   952	        assertEq(after_.index, before.index, "index unchanged");
+   953	        assertEq(after_.forceSellable, newForceSellable, "setting updated");
+   954	
+   955	        sell(first.market, 1e18);
+   956	        assertEq(adapter.marketData(marketId).index, 0, "updated index");
+   957	        assertEq(adapter.marketData(marketId).forceSellable, newForceSellable, "setting unchanged");
+   958	        assertEq(adapter.marketData(marketId).minForceSellPrice, newMinForceSellPrice, "min price unchanged");
+   959	    }
+   960	
+   961	    function testForceRemoveNotSubmitted(address caller, bytes32 marketId) public {
+   962	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   963	        vm.prank(caller);
+   964	        adapter.forceRemove(marketId);
+   965	    }
+   966	
+   967	    function testForceRemoveRequiresOwnApproval() public {
+   968	        Offer memory offer = buy(7 days, 1e18);
+   969	        bytes32 marketId = _marketId(offer.market);
+   970	        setForceSellable(marketId);
+   971	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   972	        vm.prank(curator);
+   973	        adapter.forceRemove(marketId);
+   974	    }
+   975	
+   976	    function testForceRemoveTimelock(address caller) public {
+   977	        Offer memory offer = buy(7 days, 1e18);
+   978	        bytes32 marketId = _marketId(offer.market);
+   979	        submitTimelock(IMidnightAdapterBase.forceRemove.selector, 1 days);
+   980	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId));
+   981	        assertEq(data.length, 36, "calldata fits submit limit");
+   982	        vm.prank(curator);
+   983	        adapter.submit(data);
+   984	
+   985	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   986	        adapter.forceRemove(bytes32(uint256(marketId) ^ 1));
+   987	        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
+   988	        adapter.forceRemove(marketId);
+   989	        skip(1 days);
+   990	        vm.prank(caller);
+   991	        adapter.forceRemove(marketId);
+   992	
+   993	        assertTrue(adapter.marketData(marketId).forceRemoved, "removed after delay");
+   994	        assertEq(adapter.executableAt(data), 0, "approval consumed");
+   995	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+   996	        adapter.forceRemove(marketId);
+   997	    }
+   998	
+   999	    function testForceRemoveRevoked(bool sentinel) public {
+  1000	        Offer memory offer = buy(7 days, 1e18);
+  1001	        bytes32 marketId = _marketId(offer.market);
+  1002	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId));
+  1003	        vm.prank(curator);
+  1004	        adapter.submit(data);
+  1005	        address revoker = sentinel ? makeAddr("sentinel") : curator;
+  1006	        if (sentinel) {
+  1007	            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(revoker).checked_write(true);
+  1008	        }
+  1009	        vm.prank(revoker);
+  1010	        adapter.revoke(data);
+  1011	
+  1012	        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+  1013	        adapter.forceRemove(marketId);
+  1014	        assertFalse(adapter.marketData(marketId).forceRemoved, "not removed");
+  1015	    }
+  1016	
+  1017	    function testForceRemoveAbdicated() public {
+  1018	        Offer memory offer = buy(7 days, 1e18);
+  1019	        bytes32 marketId = _marketId(offer.market);
+  1020	        vm.startPrank(curator);
+  1021	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId)));
+  1022	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.abdicate, (IMidnightAdapterBase.forceRemove.selector)));
+  1023	        vm.stopPrank();
+  1024	        adapter.abdicate(IMidnightAdapterBase.forceRemove.selector);
+  1025	
+  1026	        vm.expectRevert(IMidnightAdapterBase.Abdicated.selector);
+  1027	        adapter.forceRemove(marketId);
+  1028	        assertFalse(adapter.marketData(marketId).forceRemoved, "not removed");
+  1029	    }
+  1030	
+  1031	    function testForceRemove() public {
+  1032	        Offer memory first = buy(1 days, 1e18);
+  1033	        Offer memory second = buy(7 days, 2e18);
+  1034	        bytes32 marketId = _marketId(first.market);
+  1035	        uint128 creditBefore = midnight.credit(marketId, address(adapter));
+  1036	        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
+  1037	        uint256 allocationBefore = parentVault.allocation(adapter.adapterId());
+  1038	        vm.prank(curator);
+  1039	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId)));
+  1040	
+  1041	        vm.expectEmit(address(adapter));
+  1042	        emit IMidnightAdapterBase.ForceRemove(marketId, 1e18);
+  1043	        adapter.forceRemove(marketId);
+  1044	
+  1045	        MarketData memory data = adapter.marketData(marketId);
+  1046	        assertEq(data.netCredit, 0, "written off");
+  1047	        assertEq(data.netRate, 0, "rate reset");
+  1048	        assertEq(data.maturity, 0, "maturity reset");
+  1049	        assertFalse(data.forceSellable, "force sellable not required");
+  1050	        assertTrue(data.forceRemoved, "force removed");
+  1051	        assertEq(adapter.marketIdsLength(), 1, "one market remains");
+  1052	        assertEq(adapter.marketIds(0), _marketId(second.market), "remaining market");
+  1053	        assertEq(adapter.marketData(_marketId(second.market)).index, 0, "remaining market index");
+  1054	        assertEq(midnight.credit(marketId, address(adapter)), creditBefore, "Midnight credit unchanged");
+  1055	        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore, "vault balance unchanged");
+  1056	        assertEq(parentVault.allocation(adapter.adapterId()), allocationBefore - 1e18, "allocation written off");
+  1057	        bytes32[] memory ids = adapter.ids(first.market);
+  1058	        for (uint256 i; i < ids.length; i++) {
+  1059	            assertEq(parentVault.allocation(ids[i]), allocationBefore - 1e18, "cap allocation written off");
+  1060	        }
+  1061	
+  1062	        vm.expectRevert(IMidnightAdapterBase.ForceRemoved.selector);
+  1063	        withdrawToVault(first.market, 0);
+  1064	    }
+  1065	
+  1066	    function testForceRemoveLastMarket() public {
+  1067	        Offer memory offer = buy(7 days, 1e18);
+  1068	        forceRemove(_marketId(offer.market));
+  1069	        assertEq(adapter.marketIdsLength(), 0, "no tracked markets");
+  1070	        assertEq(adapter.realAssets(), 0, "written off");
+  1071	        assertEq(parentVault.allocation(adapter.adapterId()), 0, "allocation cleared");
+  1072	    }
+  1073	
+  1074	    /// forge-config: default.isolate = true
+  1075	    function testForceRemoveAfterFullExitRealVault() public {
+  1076	        setUpRealVault();
+  1077	        Offer memory offer = buyOnRealVault(7 days, 1e18);
+  1078	        bytes32 marketId = _marketId(offer.market);
+  1079	        vm.prank(curator);
+  1080	        adapter.submit(abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId)));
+  1081	        skip(7 days);
+  1082	        deal(address(loanToken), address(this), 1e18);
+  1083	        forceDeallocateOnRealVault(offer.market, 1e18);
+  1084	        assertEq(adapter.marketData(marketId).netCredit, 0, "fully exited");
+  1085	
+  1086	        vm.expectEmit(address(adapter));
+  1087	        emit IMidnightAdapterBase.ForceRemove(marketId, 0);
+  1088	        adapter.forceRemove(marketId);
+  1089	
+  1090	        assertTrue(adapter.marketData(marketId).forceRemoved, "force removed");
+  1091	        assertEq(realVault.allocation(adapter.adapterId()), 0, "allocation unchanged");
+  1092	    }
+  1093	
+  1094	    function testForceRemoveRealVaultWithSentinelAfterAllocatorRevocation() public {
+  1095	        setUpRealVault();
+  1096	        Offer memory offer = buyOnRealVault(7 days, 1e18);
+  1097	        bytes32 marketId = _marketId(offer.market);
+  1098	        submitAndCall(realVault, abi.encodeCall(IVaultV2.setIsAllocator, (address(adapter), false)));
+  1099	        bytes memory data = abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId));
+  1100	        vm.prank(curator);
+  1101	        adapter.submit(data);
+  1102	
+  1103	        vm.expectRevert(ErrorsLib.Unauthorized.selector);
+  1104	        adapter.forceRemove(marketId);
+  1105	        assertFalse(adapter.marketData(marketId).forceRemoved, "failed removal rolled back");
+  1106	        assertEq(adapter.marketData(marketId).netCredit, 1e18, "credit retained");
+  1107	        assertGt(adapter.executableAt(data), 0, "approval retained");
+  1108	
+  1109	        vm.prank(owner);
+  1110	        realVault.setIsSentinel(address(adapter), true);
+  1111	        adapter.forceRemove(marketId);
+  1112	
+  1113	        assertFalse(realVault.isAllocator(address(adapter)), "allocator not restored");
+  1114	        assertTrue(adapter.marketData(marketId).forceRemoved, "force removed");
+  1115	        assertEq(adapter.marketIdsLength(), 0, "no tracked markets");
+  1116	        assertEq(adapter.realAssets(), 0, "written off");
+  1117	        bytes32[] memory ids = adapter.ids(offer.market);
+  1118	        for (uint256 i; i < ids.length; i++) {
+  1119	            assertEq(realVault.allocation(ids[i]), 0, "cap allocation cleared");
+  1120	        }
+  1121	        assertEq(midnight.credit(marketId, address(adapter)), 1e18, "Midnight credit unchanged");
+  1122	        assertEq(loanToken.balanceOf(address(realVault)), 9e18, "vault balance unchanged");
+  1123	    }
+  1124	
+  1125	    function testForceRemovePreventsBuy(bool zeroCredit) public {

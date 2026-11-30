@@ -1,0 +1,1500 @@
+    49	
+    50	    /// @dev Permissioned to not let people extract the signature of a batch and start taking before or take even though the batch reverted. Both the caller and the signer are subject to the same authorization as setIsRootRatified.
+    51	    function setIsRootRatifiedWithSig(
+    52	        address maker,
+    53	        bytes32 root,
+    54	        uint256 height,
+    55	        bool newIsRootRatified,
+    56	        uint128 nonce,
+    57	        uint256 deadline,
+    58	        uint8 v,
+    59	        bytes32 r,
+    60	        bytes32 s
+    61	    ) external returns (bytes32) {
+    62	        require(maker == msg.sender || IMidnight(MIDNIGHT).isAuthorized(maker, msg.sender), Unauthorized());
+    63	        require(deadline >= block.timestamp, DeadlineExpired());
+    64	        bytes32 hashStruct = keccak256(
+    65	            abi.encode(HashLib.rateRatifierV1OfferTreeTypeHash(height), maker, root, newIsRootRatified, nonce, deadline)
+    66	        );
+    67	        bytes32 digest = keccak256(bytes.concat("\x19\x01", DOMAIN_SEPARATOR(), hashStruct));
+    68	        // forge-lint: disable-next-item(ecrecover) malleability is ok thanks to the nonce.
+    69	        address _signer = ecrecover(digest, v, r, s);
+    70	        require(_signer != address(0), InvalidSignature());
+    71	        require(_signer == maker || IMidnight(MIDNIGHT).isAuthorized(maker, _signer), Unauthorized());
+    72	        Ratification memory _ratification = ratification[maker][root];
+    73	        if (nonce == _ratification.rootNonce) {
+    74	            ratification[maker][root] = Ratification({isRootRatified: newIsRootRatified, rootNonce: nonce + 1});
+    75	        } else {
+    76	            require(nonce < _ratification.rootNonce, InvalidNonce());
+    77	            require(_ratification.isRootRatified == newIsRootRatified, RatifiedStatusChanged());
+    78	        }
+    79	        emit SetIsRootRatifiedWithSig(
+    80	            msg.sender, _signer, maker, root, height, newIsRootRatified, nonce, _ratification.rootNonce
+    81	        );
+    82	        return SET_IS_ROOT_RATIFIED_SUCCESS;
+    83	    }
+    84	
+    85	    /// forge-lint: disable-next-item(mixed-case-function)
+    86	    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+    87	        return keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(this)));
+    88	    }
+    89	
+    90	    function isRatified(Offer memory offer, bytes memory ratifierData, address taker) external view returns (bytes32) {
+    91	        (bytes32 root, uint256 leafIndex, bytes32[] memory proof, uint256 rate, address allowedTaker) =
+    92	            abi.decode(ratifierData, (bytes32, uint256, bytes32[], uint256, address));
+    93	        require(allowedTaker == address(0) || taker == allowedTaker, UnauthorizedTaker());
+    94	        uint256 timeToMaturity = UtilsLib.zeroFloorSub(offer.market.maturity, block.timestamp);
+    95	        uint256 offerPrice = TickLib.tickToPrice(offer.tick);
+    96	        if (offer.buy) require(offerPrice <= WAD.mulDivDown(WAD, WAD + rate * timeToMaturity), WorsePrice());
+    97	        else require(offerPrice >= WAD.mulDivUp(WAD, WAD + rate * timeToMaturity), WorsePrice());
+    98	        require(
+    99	            HashLib.isLeaf(root, HashLib.hashRateRatifierV1Offer(offer, rate, allowedTaker), leafIndex, proof),
+   100	            InvalidProof()
+   101	        );
+   102	        require(ratification[offer.maker][root].isRootRatified, NotRatified());
+   103	        return CALLBACK_SUCCESS;
+   104	    }
+   105	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/SetterRatifier.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	import {ISetterRatifier} from "./interfaces/ISetterRatifier.sol";
+     6	import {IMidnight, Offer} from "../interfaces/IMidnight.sol";
+     7	import {CALLBACK_SUCCESS} from "../libraries/ConstantsLib.sol";
+     8	import {HashLib} from "./libraries/HashLib.sol";
+     9	
+    10	/// @dev This ratifier checks that the offer has been ratified by an authorized address in a Merkle tree of offers. To that end, it expects the ratifier data to contain the root of the tree, the leaf index of the offer in the tree, and the proof of the offer in the tree.
+    11	/// @dev The root should correspond to the root of the offer tree, which is a Merkle tree of offers.
+    12	/// @dev The leaf index determines each hash order during merkle proof verification.
+    13	/// @dev This ratifier must only be used with the Midnight instance at MIDNIGHT.
+    14	contract SetterRatifier is ISetterRatifier {
+    15	    address public immutable MIDNIGHT;
+    16	
+    17	    mapping(address maker => mapping(bytes32 root => bool)) public isRootRatified;
+    18	
+    19	    constructor(address _midnight) {
+    20	        MIDNIGHT = _midnight;
+    21	    }
+    22	
+    23	    /// @dev All offers in a tree are expected to share the same maker and ratifier. Otherwise all offers in a tree might not be ratified or unratified by a single call to this function.
+    24	    function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified) external {
+    25	        require(maker == msg.sender || IMidnight(MIDNIGHT).isAuthorized(maker, msg.sender), Unauthorized());
+    26	        isRootRatified[maker][root] = newIsRootRatified;
+    27	        emit SetIsRootRatified(msg.sender, maker, root, newIsRootRatified);
+    28	    }
+    29	
+    30	    function isRatified(Offer memory offer, bytes memory ratifierData, address) external view returns (bytes32) {
+    31	        (bytes32 root, uint256 leafIndex, bytes32[] memory proof) =
+    32	            abi.decode(ratifierData, (bytes32, uint256, bytes32[]));
+    33	        require(HashLib.isLeaf(root, HashLib.hashOffer(offer), leafIndex, proof), InvalidProof());
+    34	        require(isRootRatified[offer.maker][root], NotRatified());
+    35	        return CALLBACK_SUCCESS;
+    36	    }
+    37	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/interfaces/IEcrecoverRatifier.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IRatifier} from "../../interfaces/IRatifier.sol";
+     6	
+     7	struct Signature {
+     8	    uint8 v;
+     9	    bytes32 r;
+    10	    bytes32 s;
+    11	}
+    12	
+    13	/// @dev keccak256("EIP712Domain(uint256 chainId,address verifyingContract)").
+    14	bytes32 constant EIP712_DOMAIN_TYPEHASH = 0x47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218;
+    15	
+    16	interface IEcrecoverRatifier is IRatifier {
+    17	    /// ERRORS ///
+    18	    error InvalidProof();
+    19	    error InvalidSignature();
+    20	    error RootCanceled();
+    21	    error Unauthorized();
+    22	
+    23	    /// EVENTS ///
+    24	    event CancelRoot(address indexed caller, address indexed maker, bytes32 indexed root);
+    25	
+    26	    /// FUNCTIONS ///
+    27	    function cancelRoot(address maker, bytes32 root) external;
+    28	
+    29	    /// STORAGE GETTERS ///
+    30	    function MIDNIGHT() external view returns (address);
+    31	    function isRootCanceled(address maker, bytes32 root) external view returns (bool);
+    32	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/interfaces/IPriceRatifierV1.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IRatifiersV1Common} from "./IRatifiersV1Common.sol";
+     6	
+     7	struct Ratification {
+     8	    bool isRootRatified;
+     9	    uint128 rootNonce;
+    10	}
+    11	
+    12	/// @dev keccak256("EIP712Domain(uint256 chainId,address verifyingContract)").
+    13	bytes32 constant EIP712_DOMAIN_TYPEHASH = 0x47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218;
+    14	
+    15	interface IPriceRatifierV1 is IRatifiersV1Common {
+    16	    /// ERRORS ///
+    17	    error DeadlineExpired();
+    18	    error InvalidNonce();
+    19	    error InvalidProof();
+    20	    error InvalidSignature();
+    21	    error NotRatified();
+    22	    error RatifiedStatusChanged();
+    23	    error Unauthorized();
+    24	    error UnauthorizedTaker();
+    25	
+    26	    /// EVENTS ///
+    27	    event SetIsRootRatified(
+    28	        address indexed caller, address indexed maker, bytes32 indexed root, bool newIsRootRatified
+    29	    );
+    30	
+    31	    event SetIsRootRatifiedWithSig(
+    32	        address caller,
+    33	        address indexed signer,
+    34	        address indexed maker,
+    35	        bytes32 indexed root,
+    36	        uint256 height,
+    37	        bool newIsRootRatified,
+    38	        uint128 signatureNonce,
+    39	        uint128 previousNonce
+    40	    );
+    41	
+    42	    /// GETTERS ///
+    43	    function DOMAIN_SEPARATOR() external view returns (bytes32);
+    44	
+    45	    /// STORAGE GETTERS ///
+    46	    function MIDNIGHT() external view returns (address);
+    47	    function ratification(address maker, bytes32 root) external view returns (bool isRootRatified, uint128 rootNonce);
+    48	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/interfaces/IRateRatifierV1.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IRatifiersV1Common} from "./IRatifiersV1Common.sol";
+     6	
+     7	struct Ratification {
+     8	    bool isRootRatified;
+     9	    uint128 rootNonce;
+    10	}
+    11	
+    12	/// @dev keccak256("EIP712Domain(uint256 chainId,address verifyingContract)").
+    13	bytes32 constant EIP712_DOMAIN_TYPEHASH = 0x47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218;
+    14	
+    15	interface IRateRatifierV1 is IRatifiersV1Common {
+    16	    /// ERRORS ///
+    17	    error DeadlineExpired();
+    18	    error InvalidNonce();
+    19	    error InvalidProof();
+    20	    error InvalidSignature();
+    21	    error NotRatified();
+    22	    error RatifiedStatusChanged();
+    23	    error Unauthorized();
+    24	    error UnauthorizedTaker();
+    25	    error WorsePrice();
+    26	
+    27	    /// EVENTS ///
+    28	    event SetIsRootRatified(
+    29	        address indexed caller, address indexed maker, bytes32 indexed root, bool newIsRootRatified
+    30	    );
+    31	    event SetIsRootRatifiedWithSig(
+    32	        address caller,
+    33	        address indexed signer,
+    34	        address indexed maker,
+    35	        bytes32 indexed root,
+    36	        uint256 height,
+    37	        bool newIsRootRatified,
+    38	        uint128 signatureNonce,
+    39	        uint128 previousNonce
+    40	    );
+    41	
+    42	    /// GETTERS ///
+    43	    function DOMAIN_SEPARATOR() external view returns (bytes32);
+    44	
+    45	    /// STORAGE GETTERS ///
+    46	    function MIDNIGHT() external view returns (address);
+    47	    function ratification(address maker, bytes32 root) external view returns (bool isRootRatified, uint128 rootNonce);
+    48	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/interfaces/IRatifiersV1Common.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IRatifier} from "../../interfaces/IRatifier.sol";
+     6	
+     7	bytes32 constant SET_IS_ROOT_RATIFIED_SUCCESS = keccak256("morpho.midnight.setIsRootRatifiedSuccess");
+     8	
+     9	interface IRatifiersV1Common is IRatifier {
+    10	    function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified) external returns (bytes32);
+    11	    function setIsRootRatifiedWithSig(
+    12	        address maker,
+    13	        bytes32 root,
+    14	        uint256 height,
+    15	        bool newIsRootRatified,
+    16	        uint128 nonce,
+    17	        uint256 deadline,
+    18	        uint8 v,
+    19	        bytes32 r,
+    20	        bytes32 s
+    21	    ) external returns (bytes32);
+    22	
+    23	    function isRootRatified(address maker, bytes32 root) external view returns (bool);
+    24	    function rootNonce(address maker, bytes32 root) external view returns (uint128);
+    25	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/interfaces/ISetterRatifier.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IRatifier} from "../../interfaces/IRatifier.sol";
+     6	
+     7	interface ISetterRatifier is IRatifier {
+     8	    /// ERRORS ///
+     9	    error InvalidProof();
+    10	    error Unauthorized();
+    11	    error NotRatified();
+    12	
+    13	    /// EVENTS ///
+    14	    event SetIsRootRatified(
+    15	        address indexed caller, address indexed maker, bytes32 indexed root, bool newIsRootRatified
+    16	    );
+    17	
+    18	    /// FUNCTIONS ///
+    19	    function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified) external;
+    20	
+    21	    /// STORAGE GETTERS ///
+    22	    function MIDNIGHT() external view returns (address);
+    23	    function isRootRatified(address maker, bytes32 root) external view returns (bool);
+    24	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/libraries/HashLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {Offer, Market, CollateralParams} from "../../interfaces/IMidnight.sol";
+     6	
+     7	/// @dev keccak256("CollateralParams(address token,uint256 lltv,uint256 liquidationCursor,address oracle)").
+     8	bytes32 constant COLLATERAL_PARAMS_TYPEHASH = 0x39ed3f928d24fd00574b1a02aba9c2483abcf5d9a3a366118c9a5aa29885b841;
+     9	/// @dev keccak256(bytes.concat(MARKET_TYPE, COLLATERAL_PARAMS_TYPE)).
+    10	bytes32 constant MARKET_TYPEHASH = 0x510b3862f3816a109c9340b76972e8a30984246be06e034ae12ed2934220391a;
+    11	/// @dev keccak256(bytes.concat(OFFER_TYPE, COLLATERAL_PARAMS_TYPE, MARKET_TYPE)).
+    12	bytes32 constant OFFER_TYPEHASH = 0x9905214264a9fb7b6cc1b0e33db7a04687c6e4185a84755d29914314aa9d8906;
+    13	/// @dev keccak256(bytes.concat(RATE_RATIFIER_V1_OFFER_TYPE, COLLATERAL_PARAMS_TYPE, MARKET_TYPE)).
+    14	bytes32 constant RATE_RATIFIER_V1_OFFER_TYPEHASH = 0x8e0f9c17bf7e919b5f22e8c6c4e787905f45864a4be441067bbd2e65b35c3de1;
+    15	/// @dev keccak256(bytes.concat(PRICE_RATIFIER_V1_OFFER_TYPE, COLLATERAL_PARAMS_TYPE, MARKET_TYPE)).
+    16	bytes32 constant PRICE_RATIFIER_V1_OFFER_TYPEHASH = 0x62a94097fbcb9b56e3cf7b4f7bb075b49540b1364815434ff4b16bc4decb303d;
+    17	
+    18	library HashLib {
+    19	    error LeafIndexOutOfRange();
+    20	    error TreeTooHigh();
+    21	
+    22	    /// @dev Returns the EIP-712 typehash of OfferTree(Offer[2]...[2] offerTree) with height levels.
+    23	    /// @dev Same as keccak256(bytes.concat("OfferTree(Offer[2]...[2] offerTree)", COLLATERAL_PARAMS_TYPE, MARKET_TYPE, OFFER_TYPE)).
+    24	    /// @dev Reverts if height is greater than 20.
+    25	    function offerTreeTypeHash(uint256 height) internal pure returns (bytes32) {
+    26	        if (height <= 10) {
+    27	            if (height == 0) return 0x270da1ebafc0f24637af3612fb8c3a1d828fcb56d3637c24e86dd006b12ca7f9;
+    28	            if (height == 1) return 0x828b9cdf8326a1cf234328e4d5229546a98fb72ef73624f5b6b31538e555b96c;
+    29	            if (height == 2) return 0xfcb7a3ca4094246b8185620c4cf025c93032b6f0384805aa3f22afe04290e982;
+    30	            if (height == 3) return 0xcc97cb1955496a5269b5a7afca62ba694edcab26ba838a1adbd257931249de92;
+    31	            if (height == 4) return 0xda3feb08db360ad9e09540132ff04d2b6a596fdaa4747892217aaa4c7c9bcc31;
+    32	            if (height == 5) return 0x15bd6e2aa1a7a61614187ac16d2cbf8610c8f2f3c3d9eaa380ae7a501ee3cf06;
+    33	            if (height == 6) return 0xb726cb7fab1a24c28213cbd482fa5a301f127fb25feb01da341919983a72711a;
+    34	            if (height == 7) return 0xcea9cd557c6f821868ea287304199d0e0554af630bfa8fe36c64eb3bbacca418;
+    35	            if (height == 8) return 0xf7dbde8234e8e345cec8fc0a8ac5909ee336b214882751ecd51e7b37df4f6cdd;
+    36	            if (height == 9) return 0x5400a5d43d39e6bfe910af8cb84ac77bf501d310413769dffd62ccecda8b00c6;
+    37	            return 0x0754209b60d99d0822b3ecd5a970f9db09df9c8998a8441e24b81f06d6c76fee;
+    38	        } else {
+    39	            if (height == 11) return 0xf5d561d88647c3b38ed6636709d3166819fc66f8ed52a0daf4ae186387b4646c;
+    40	            if (height == 12) return 0x5801c07a6c7df039ce00a7a2b8bd92aa1cf333c30b0bc3d78768590b6063d09e;
+    41	            if (height == 13) return 0xc9da7190eaf4b14c7cb1c14f9898256c0adb6b1dc303afe79594dea64fe199c0;
+    42	            if (height == 14) return 0xa47534c85ac57c583568465d40fd46683d2d558d8129fe1aca01e93023afca92;
+    43	            if (height == 15) return 0xb1e841691fb54f4ef85e2ed9de45d610e57f49e1e6eb2510ceead16e447dd519;
+    44	            if (height == 16) return 0x4fa4f16f09f0c36c7670449a4032073380d28a60071e12ee8874bb3e5a8318fc;
+    45	            if (height == 17) return 0x817bbaac8bb863670f488b454cdd5d0990d9d81871a68e9df381c3c13d3f2ba2;
+    46	            if (height == 18) return 0xc447f06079bddf4b011523c4bce119e9e90fdf937de4ee88f48010406560e9c1;
+    47	            if (height == 19) return 0x1608d5eb56943c667c34b413f9f8a1c24a84ddfe1301a9c25487e638de1f5822;
+    48	            if (height == 20) return 0x3a677100d2e855c24a62d1e9c365bff90d02287f066a07064843ca1ee70ea113;
+    49	            revert TreeTooHigh();
+    50	        }
+    51	    }
+    52	
+    53	    /// @dev Returns the EIP-712 typehash of SetIsRootRatified(address maker,PriceRatifierV1Offer[2]...[2] offerTree,bool newIsRootRatified,uint128 nonce,uint256 deadline) with height levels.
+    54	    /// @dev Same as keccak256(bytes.concat("SetIsRootRatified(address maker,PriceRatifierV1Offer[2]...[2] offerTree,bool newIsRootRatified,uint128 nonce,uint256 deadline)", COLLATERAL_PARAMS_TYPE, MARKET_TYPE, PRICE_RATIFIER_V1_OFFER_TYPE)), where PriceRatifierV1Offer encodes an Offer with an `allowedTaker` (address).
+    55	    /// @dev Reverts if height is greater than 20.
+    56	    function priceRatifierV1OfferTreeTypeHash(uint256 height) internal pure returns (bytes32) {
+    57	        if (height <= 10) {
+    58	            if (height == 0) return 0xb1ace380d05f4ac34ef45873700875be9df2e200d2ec832bf092cb8437f4eae5;
+    59	            if (height == 1) return 0xa303fe781c624443882aa9e8b99cdf2826603a671a02c25603f88391708771c0;
+    60	            if (height == 2) return 0x139e949dbfaf7e1bf9d8cd78cdf4a4efb355ff8ba71c82b6815c104d36fe8555;
+    61	            if (height == 3) return 0xe4ff26f1951cb73292eae37be50510a26801c09959f694fe47cb6f19f443cb67;
+    62	            if (height == 4) return 0xf1dd23aebe9380e4db836fbf99ae973221887193e697bc848e75cca7fcadcbe2;
+    63	            if (height == 5) return 0xb11a39e0628162c6a7560d8fd0a95d270593378889f68618a7af795a9474d48a;
+    64	            if (height == 6) return 0x4a72399512ed84e61f3396ad2bd12cb5415a9732537eb76a6f1bf1ed30cddee1;
+    65	            if (height == 7) return 0xa030e3a96cdd2e5e7e4757c48df44dff49854ec9de31dc277c62d1e1060cc17a;
+    66	            if (height == 8) return 0x7733df74e13b8e85284151c34ac2476dbd241e5c5e496694e257c74b6a8acee8;
+    67	            if (height == 9) return 0x83a1f7ea0262ebc3ea8cfa820a9be63fc83086dfea6ee3268da922f45fee5b13;
+    68	            return 0x0968b576e420ba33e2eab2c8a766192ba853fb3da4aca87a083a4dfe53e642f0;
+    69	        } else {
+    70	            if (height == 11) return 0xc760e9254ae8c8a80cb9b379cc767f99110a4066a307275feebaa39095a6d140;
+    71	            if (height == 12) return 0x3b977afee7bd3ee24be1392b0aa286d8489e63c12dff83a82784fd1c7fabc4bf;
+    72	            if (height == 13) return 0x6055a19da25d0456eafefd697fcd51c7df2705070448ca87fc430d1b33734535;
+    73	            if (height == 14) return 0x06b9fa75846ce4b8134e8f9176141d01588ab142d04409f85c415fd402b5de67;
+    74	            if (height == 15) return 0xfc0b6b6e102a0747a311ed5d50deef2c8f4560e16cff7d952ce40e98c5c5a7d5;
+    75	            if (height == 16) return 0xfca320e7d38a66e841090d6a820726d4ea6b9dcfb64a5ba42e53ea214489887b;
+    76	            if (height == 17) return 0x2736bed4e235ee2c705fb0fb9140354b4d017d6da049f32556b9d6549e5f680b;
+    77	            if (height == 18) return 0x2efe1fd57f0abc80ee7064c7e0588de2516087cee3e3371f8c9a8e63847f3825;
+    78	            if (height == 19) return 0x768858c6173f99ca94a134ac6636f8a2518203dacb257a1ab0a5e0e57b0ffd26;
+    79	            if (height == 20) return 0x9498f487d5d006cef8262f8375d47aaf99f3b160c07a9154d5c0b052a3866e34;
+    80	            revert TreeTooHigh();
+    81	        }
+    82	    }
+    83	
+    84	    /// @dev Returns the EIP-712 typehash of SetIsRootRatified(address maker,RateRatifierV1Offer[2]...[2] offerTree,bool newIsRootRatified,uint128 nonce,uint256 deadline) with height levels.
+    85	    /// @dev Same as keccak256(bytes.concat("SetIsRootRatified(address maker,RateRatifierV1Offer[2]...[2] offerTree,bool newIsRootRatified,uint128 nonce,uint256 deadline)", COLLATERAL_PARAMS_TYPE, MARKET_TYPE, RATE_RATIFIER_V1_OFFER_TYPE)), where RateRatifierV1Offer encodes an Offer with `tick` replaced by `rate` (uint256) and an `allowedTaker` (address).
+    86	    /// @dev Reverts if height is greater than 20.
+    87	    function rateRatifierV1OfferTreeTypeHash(uint256 height) internal pure returns (bytes32) {
+    88	        if (height <= 10) {
+    89	            if (height == 0) return 0xc4253cea37da3bbb411fff0b44a6e9d2688289a08ede97eda83c6071ca73e4a6;
+    90	            if (height == 1) return 0x68def127c4f986ef73496dab9c783abaac0e15c2c431dccf12bd56afe7d52ad8;
+    91	            if (height == 2) return 0x49171b2c7afc3c2ee325bc36dd3836b4efdaccb4b0e69857ca4802d4504d17f4;
+    92	            if (height == 3) return 0x3dadef1d80f6a703648d1999643c546a22fa58195472e921b947c8645bdef7d3;
+    93	            if (height == 4) return 0xa9588e060964bc515a9e9eef35294fda8fdc0761c8b46119510c189e7bc8b650;
+    94	            if (height == 5) return 0xe979e61f79c4b26004001d57c2a66b4a04d53b3608e2f1bcfe27cfd7dec43e14;
+    95	            if (height == 6) return 0x13fe440e0682f5ada6103f21a4c2032a14d14b55b8c1cbf88704106eab8c34e6;
+    96	            if (height == 7) return 0x0ab76fd280316abe2ea2bdbb0c92d7775110dee7c2ed850c2844953570d69db3;
+    97	            if (height == 8) return 0xc8e75af0f3e4f1f9a268eaaf3c382179da6b187a6ec595697683e73b0664d727;
+    98	            if (height == 9) return 0x89b340f8331ee326bfd33f56049f82c4d10cf0e1853d5ee145525319f85f714c;
+    99	            return 0x7ed2ac551b20dd5806efb9d885cffe0ea127f15d5f67144e51af20d5af868086;
+   100	        } else {
+   101	            if (height == 11) return 0xe08872bdb32c4d112f5b58383f9608fa282930fdc1ed17c2a5f4f29f583e7362;
+   102	            if (height == 12) return 0x6ba12f22489ba319c1dfb9040755a73e59037f47d28af3658fc18fdba4507f7d;
+   103	            if (height == 13) return 0x5a3d9742d7062454d2d2efc8480a9833367b86f1737f771d4fc05fbf9bf27e9d;
+   104	            if (height == 14) return 0x62ac53698660ca5fe578d64e65fdcae34fef97c819061a80c842954d666264e1;
+   105	            if (height == 15) return 0xccd7c440dd782374a52b11168705ebf6b63cd81dbfaaf1c14bf794cff6a943bf;
+   106	            if (height == 16) return 0x9adf2e5976891693bf5baadef999033f15bb896db52c4096bdfb5eaa0b731107;
+   107	            if (height == 17) return 0xf090b8584863dc2767a68251bca55216f5ef95878dd098d36bca59d09bdff0a2;
+   108	            if (height == 18) return 0xb49bc5b705b928c0a7a9d244ba706719d82a0aec4a0ec165263e4fb740b11c35;
+   109	            if (height == 19) return 0x03f732308990e47a45b63e1f98af30f3b35bd6f930e2bcc08759dfc91afcb1c2;
+   110	            if (height == 20) return 0xa90191f8f9bf3412255a92ee907857050fbd446516e63218ad832993abe4ba10;
+   111	            revert TreeTooHigh();
+   112	        }
+   113	    }
+   114	
+   115	    /// @dev Verifies a Merkle proof using the leaf index to determine the left/right position of each sibling.
+   116	    /// @dev Works for offer-tree heights up to 256, the bit-width of leafIndex.
+   117	    function isLeaf(bytes32 root, bytes32 leafHash, uint256 leafIndex, bytes32[] memory proof)
+   118	        internal
+   119	        pure
+   120	        returns (bool)
+   121	    {
+   122	        require(leafIndex >> proof.length == 0, LeafIndexOutOfRange());
+   123	        bytes32 currentHash = leafHash;
+   124	        for (uint256 i = 0; i < proof.length; i++) {
+   125	            currentHash = (leafIndex >> i) & 1 == 0 ? hashNode(currentHash, proof[i]) : hashNode(proof[i], currentHash);
+   126	        }
+   127	        return currentHash == root;
+   128	    }
+   129	
+   130	    /// @dev Returns the keccak256 hash of the concatenation of left and right.
+   131	    function hashNode(bytes32 left, bytes32 right) internal pure returns (bytes32 value) {
+   132	        assembly ("memory-safe") {
+   133	            mstore(0x00, left)
+   134	            mstore(0x20, right)
+   135	            value := keccak256(0x00, 0x40)
+   136	        }
+   137	    }
+   138	
+   139	    /// @dev Computes the EIP-712 hash struct of a CollateralParams.
+   140	    function hashCollateralParams(CollateralParams memory collateralParams) internal pure returns (bytes32) {
+   141	        return keccak256(
+   142	            abi.encode(
+   143	                COLLATERAL_PARAMS_TYPEHASH,
+   144	                collateralParams.token,
+   145	                collateralParams.lltv,
+   146	                collateralParams.liquidationCursor,
+   147	                collateralParams.oracle
+   148	            )
+   149	        );
+   150	    }
+   151	
+   152	    /// @dev Computes the EIP-712 hash struct of a Market.
+   153	    function hashMarket(Market memory market) internal pure returns (bytes32) {
+   154	        bytes32[] memory collateralParamsHashes = new bytes32[](market.collateralParams.length);
+   155	        for (uint256 i = 0; i < market.collateralParams.length; i++) {
+   156	            collateralParamsHashes[i] = hashCollateralParams(market.collateralParams[i]);
+   157	        }
+   158	
+   159	        bytes32 collateralParamsHash;
+   160	        // same as keccak256(abi.encodePacked(collateralParamsHashes));
+   161	        assembly ("memory-safe") {
+   162	            collateralParamsHash := keccak256(
+   163	                add(collateralParamsHashes, 0x20),
+   164	                mul(mload(collateralParamsHashes), 0x20)
+   165	            )
+   166	        }
+   167	
+   168	        return keccak256(
+   169	            abi.encode(
+   170	                MARKET_TYPEHASH,
+   171	                market.chainId,
+   172	                market.midnight,
+   173	                market.loanToken,
+   174	                collateralParamsHash,
+   175	                market.maturity,
+   176	                market.rcfThreshold,
+   177	                market.enterGate,
+   178	                market.liquidatorGate
+   179	            )
+   180	        );
+   181	    }
+   182	
+   183	    /// @dev Computes the EIP-712 hash struct of an Offer.
+   184	    function hashOffer(Offer memory offer) internal pure returns (bytes32) {
+   185	        return keccak256(
+   186	            abi.encode(
+   187	                OFFER_TYPEHASH,
+   188	                hashMarket(offer.market),
+   189	                offer.buy,
+   190	                offer.maker,
+   191	                offer.start,
+   192	                offer.expiry,
+   193	                offer.tick,
+   194	                offer.group,
+   195	                offer.callback,
+   196	                keccak256(offer.callbackData),
+   197	                offer.receiverIfMakerIsSeller,
+   198	                offer.ratifier,
+   199	                offer.reduceOnly,
+   200	                offer.maxUnits,
+   201	                offer.maxAssets,
+   202	                offer.continuousFeeCap
+   203	            )
+   204	        );
+   205	    }
+   206	
+   207	    /// @dev Computes the EIP-712 hash struct of a PriceRatifierV1Offer.
+   208	    function hashPriceRatifierV1Offer(Offer memory offer, address allowedTaker) internal pure returns (bytes32) {
+   209	        return keccak256(
+   210	            abi.encode(
+   211	                PRICE_RATIFIER_V1_OFFER_TYPEHASH,
+   212	                hashMarket(offer.market),
+   213	                offer.buy,
+   214	                offer.maker,
+   215	                offer.start,
+   216	                offer.expiry,
+   217	                offer.tick,
+   218	                allowedTaker,
+   219	                offer.group,
+   220	                offer.callback,
+   221	                keccak256(offer.callbackData),
+   222	                offer.receiverIfMakerIsSeller,
+   223	                offer.ratifier,
+   224	                offer.reduceOnly,
+   225	                offer.maxUnits,
+   226	                offer.maxAssets,
+   227	                offer.continuousFeeCap
+   228	            )
+   229	        );
+   230	    }
+   231	
+   232	    /// @dev Computes the EIP-712 hash struct of a RateRatifierV1Offer.
+   233	    function hashRateRatifierV1Offer(Offer memory offer, uint256 rate, address allowedTaker)
+   234	        internal
+   235	        pure
+   236	        returns (bytes32)
+   237	    {
+   238	        return keccak256(
+   239	            abi.encode(
+   240	                RATE_RATIFIER_V1_OFFER_TYPEHASH,
+   241	                hashMarket(offer.market),
+   242	                offer.buy,
+   243	                offer.maker,
+   244	                offer.start,
+   245	                offer.expiry,
+   246	                rate,
+   247	                allowedTaker,
+   248	                offer.group,
+   249	                offer.callback,
+   250	                keccak256(offer.callbackData),
+   251	                offer.receiverIfMakerIsSeller,
+   252	                offer.ratifier,
+   253	                offer.reduceOnly,
+   254	                offer.maxUnits,
+   255	                offer.maxAssets,
+   256	                offer.continuousFeeCap
+   257	            )
+   258	        );
+   259	    }
+   260	}
+
+================================================================================
+FILE: certora/specs/ForceRemoveMidnightAdapter.spec
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	
+     4	methods {
+     5	    function multicall(bytes[]) external => HAVOC_ALL DELETE;
+     6	
+     7	    // Same summaries as in MarketIdsMidnightAdapter.spec, where they are explained.
+     8	    function durationAllocations(uint256 length) internal returns (uint256[] memory) => arbitraryAllocations(length);
+     9	    function ids(MidnightAdapter.Market memory) internal returns (bytes32[] memory) => arbitraryIds();
+    10	
+    11	    // The id is a nested hash of the ABI-encoded market, which the prover handles poorly; any id is allowed.
+    12	    // The id is a ghost so that deallocateRevertsInForceRemovedMarket can refer to it. No call computes the id of two different markets.
+    13	    function IdLib.toId(MidnightAdapter.Market memory) internal returns (bytes32) => globalMarketId;
+    14	}
+    15	
+    16	// The id of the market given to the adapter, when the adapter computes it from the market.
+    17	persistent ghost bytes32 globalMarketId;
+    18	
+    19	function arbitraryIds() returns bytes32[] {
+    20	    bytes32[] idsArray;
+    21	    return idsArray;
+    22	}
+    23	
+    24	function arbitraryAllocations(uint256 length) returns uint256[] {
+    25	    uint256[] allocations;
+    26	    require allocations.length == length, "durationAllocations returns length allocations";
+    27	    return allocations;
+    28	}
+    29	
+    30	// Prove that a force removed market has a zero stored net credit.
+    31	strong invariant forceRemovedHasZeroNetCredit()
+    32	    forall bytes32 marketId. currentContract.marketData[marketId].forceRemoved => currentContract.marketData[marketId].netCredit == 0;
+    33	
+    34	// Check that a buy reverts in a force removed market.
+    35	rule buyRevertsInForceRemovedMarket(env e, bytes32 marketId, MidnightAdapter.Market market, uint256 paidAssets, uint256 boughtCredit, uint256 buyPendingFeeIncrease, address buyer, bytes callbackData) {
+    36	    require !currentContract.inForceDeallocate, "assume the adapter is not in forceDeallocate";
+    37	    require currentContract.marketData[marketId].forceRemoved, "assume the market is force removed";
+    38	
+    39	    onBuy@withrevert(e, marketId, market, paidAssets, boughtCredit, buyPendingFeeIncrease, buyer, callbackData);
+    40	
+    41	    assert lastReverted;
+    42	}
+    43	
+    44	// Check that a sale reverts in a force removed market.
+    45	rule saleRevertsInForceRemovedMarket(env e, bytes32 marketId, MidnightAdapter.Market market, uint256 sellerAssets, uint256 soldCredit, uint256 sellPendingFeeDecrease, address seller, address receiver, bytes callbackData) {
+    46	    require currentContract.marketData[marketId].forceRemoved, "assume the market is force removed";
+    47	
+    48	    onSell@withrevert(e, marketId, market, sellerAssets, soldCredit, sellPendingFeeDecrease, seller, receiver, callbackData);
+    49	
+    50	    assert lastReverted;
+    51	}
+    52	
+    53	// Check that a withdrawal and a force deallocation revert in a force removed market.
+    54	rule deallocateRevertsInForceRemovedMarket(env e, bytes data, uint256 assets, bytes4 selector, address sender) {
+    55	    require sender != currentContract, "assume the call is a withdrawal or a force deallocation, not a change that the adapter reports itself";
+    56	    require currentContract.marketData[globalMarketId].forceRemoved, "assume the market is force removed";
+    57	
+    58	    deallocate@withrevert(e, data, assets, selector, sender);
+    59	
+    60	    assert lastReverted;
+    61	}
+    62	
+    63	// Check that a force removal cannot be deactivated.
+    64	rule forceRemovalCannotBeDeactivated(env e, method f, calldataarg args, bytes32 marketId) {
+    65	    require currentContract.marketData[marketId].forceRemoved, "assume the market is force removed";
+    66	
+    67	    f(e, args);
+    68	
+    69	    assert currentContract.marketData[marketId].forceRemoved;
+    70	}
+
+================================================================================
+FILE: certora/specs/LivenessMidnightAdapter.spec
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	
+     4	using Midnight as Midnight;
+     5	
+     6	methods {
+     7	    // The lock is in transient storage at a hashed slot, which CVL can't constrain directly.
+     8	    function Midnight.liquidationLocked(bytes32 id, address user) external returns (bool) => liquidationLockedGhost(id, user);
+     9	}
+    10	
+    11	ghost liquidationLockedGhost(bytes32, address) returns bool;
+    12	
+    13	// Check that realAssets doesn't revert outside of a buy or a sale.
+    14	// With optimistic_loop and loop_iter 2, this rule only checks lists of up to 2 markets, but this is not losing generality, for the following reasons.
+    15	// Each iteration leaves storage unchanged and adds at most max_uint128 to assets: netCredit fits in uint128, and discounting cannot increase it.
+    16	// For longer lists, marketIdsLengthBounded in MarketIdsMidnightAdapter.spec bounds the length to MAX_MARKETS = 250, so assets < 2^136 and cannot overflow.
+    17	rule livenessRealAssets(env e) {
+    18	    require e.msg.value == 0, "realAssets is not payable";
+    19	    require forall bytes32 id. !liquidationLockedGhost(id, currentContract), "no sale in progress, Midnight sets this lock only during a sale";
+    20	    require forall bytes32 id. Midnight.position[id][currentContract].pendingFee <= Midnight.position[id][currentContract].credit, "see pendingContinuousFeeBoundedByCredit in Midnight's Midnight.spec";
+    21	    require forall bytes32 id. Midnight.position[id][currentContract].lastLossFactor <= Midnight.marketState[id].lossFactor, "see lastLossFactorLeqMarketLossFactor in Midnight's Midnight.spec";
+    22	
+    23	    realAssets@withrevert(e);
+    24	
+    25	    assert !lastReverted;
+    26	}
+
+================================================================================
+FILE: certora/specs/MarketIdsMidnightAdapter.spec
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	
+     4	methods {
+     5	    function multicall(bytes[]) external => HAVOC_ALL DELETE;
+     6	    function MAX_MARKETS() external returns (uint256) envfree;
+     7	
+     8	    // durationAllocations loops over marketIds and, with optimistic_loop, paths with more than loop_iter iterations are pruned, so without this summary onBuy would only be checked on short market lists, while the invariants depend on the list's length.
+     9	    // The ids summary is needed, because otherwise the prover wouldn't resolve Midnight's calls in the functions that call ids.
+    10	    // It's fine if other loops are pruned: realAssets loops over marketIds but writes nothing, and the loops over durations don't write the adapter's state, so a path with more iterations has a counterpart with fewer iterations and the same market list.
+    11	    function durationAllocations(uint256 length) internal returns (uint256[] memory) => arbitraryAllocations(length);
+    12	    function ids(MidnightAdapter.Market memory) internal returns (bytes32[] memory) => arbitraryIds();
+    13	
+    14	    // Resolved so that strong invariants are not checked at this call, which is in the middle of market list updates.
+    15	    function _.lossFactor(bytes32) external => NONDET;
+    16	    function _.liquidationLocked(bytes32, address) external => NONDET;
+    17	    function _.updatePositionView(MidnightAdapter.Market, bytes32, address) external => NONDET;
+    18	
+    19	    // The id is a nested hash of the ABI-encoded market, which the prover handles poorly; any id is allowed.
+    20	    function IdLib.toId(MidnightAdapter.Market memory) internal returns (bytes32) => NONDET;
+    21	
+    22	    // Resolved so that strong invariants are not checked at this call, for listedHasNonZeroNetCredit it fails because the netCredit could be 0 because of slashing but the market is not yet removed.
+    23	    function _.accrueInterest() external => NONDET;
+    24	
+    25	    // The asset is assumed to be a standard ERC20 token.
+    26	    function SafeERC20Lib.safeTransfer(address, address, uint256) internal => NONDET;
+    27	    function SafeERC20Lib.safeTransferFrom(address, address, address, uint256) internal => NONDET;
+    28	    function SafeERC20Lib.forceApproveMax(address, address) internal => NONDET;
+    29	}
+    30	
+    31	function arbitraryIds() returns bytes32[] {
+    32	    bytes32[] idsArray;
+    33	    return idsArray;
+    34	}
+    35	
+    36	function arbitraryAllocations(uint256 length) returns uint256[] {
+    37	    uint256[] allocations;
+    38	    require allocations.length == length, "durationAllocations returns length allocations";
+    39	    return allocations;
+    40	}
+    41	
+    42	// Prove that the market list has at most MAX_MARKETS entries.
+    43	strong invariant marketIdsLengthBounded()
+    44	    currentContract.marketIds.length <= MAX_MARKETS();
+    45	
+    46	// Prove that the index stored for each listed market is its position in the list.
+    47	strong invariant marketIdsIndex()
+    48	    forall uint256 i. i < currentContract.marketIds.length => currentContract.marketData[currentContract.marketIds[i]].index == i
+    49	    {
+    50	        preserved {
+    51	            requireInvariant marketIdsLengthBounded();
+    52	            requireInvariant listedHasNonZeroNetCredit();
+    53	        }
+    54	    }
+    55	
+    56	// Prove that a market in the list has a non-zero stored net credit.
+    57	strong invariant listedHasNonZeroNetCredit()
+    58	    forall uint256 i. i < currentContract.marketIds.length => currentContract.marketData[currentContract.marketIds[i]].netCredit != 0
+    59	    {
+    60	        preserved {
+    61	            requireInvariant marketIdsIndex();
+    62	        }
+    63	    }
+
+================================================================================
+FILE: certora/specs/NetCreditMidnightAdapter.spec
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	
+     4	using Havoc as havocCallback;
+     5	
+     6	methods {
+     7	    function multicall(bytes[]) external => HAVOC_ALL DELETE;
+     8	
+     9	    function MAX_MARKETS() external returns (uint256) envfree;
+    10	
+    11	    // Same summaries as in MarketIdsMidnightAdapter.spec, where they are explained.
+    12	    function durationAllocations(uint256 length) internal returns (uint256[] memory) => arbitraryAllocations(length);
+    13	    function ids(MidnightAdapter.Market memory) internal returns (bytes32[] memory) => arbitraryIds();
+    14	    function IdLib.toId(MidnightAdapter.Market memory) internal returns (bytes32) => NONDET;
+    15	
+    16	    // Midnight.withdraw does not reenter the adapter, assuming the loan token does not reenter.
+    17	    function _.withdraw(MidnightAdapter.Market, uint256, address, address) external => HAVOC_ECF;
+    18	
+    19	    // Midnight.take only calls back the offer's callback and the taker callback, the other calls being views or loan token transfers.
+    20	    function _.take(MidnightAdapter.Offer offer, bytes, uint256, address, address, address takerCallback, bytes) external => cvlTake(offer, takerCallback) expect(uint256, uint256);
+    21	    function _.havocAll() external => HAVOC_ALL;
+    22	
+    23	    // The loan token and enter gate must not reenter the adapter.
+    24	    function _.transferFrom(address, address, uint256) external => HAVOC_ECF;
+    25	    function _.admit(address, address) external => HAVOC_ECF;
+    26	    function _.updatePositionView(MidnightAdapter.Market, bytes32 id, address user) external => cvlUpdatePositionView(id, user) expect(uint128, uint128, uint128);
+    27	}
+    28	
+    29	// The adapter's net credit (credit minus pending fee) in each Midnight market.
+    30	persistent ghost mapping(bytes32 => uint128) ghostMidnightNetCredit {
+    31	    init_state axiom forall bytes32 marketId. ghostMidnightNetCredit[marketId] == 0;
+    32	}
+    33	
+    34	// An arbitrary call if a callback is neither the adapter nor absent.
+    35	// Otherwise, the callbacks are the adapter's own: in take, the Midnight call is last, so they are checked as entry points; in forceDeallocate, onBuy clears transient flags that neither these invariants nor the remaining code read and refreshes the Midnight allowance.
+    36	function cvlTake(MidnightAdapter.Offer offer, address takerCallback) returns (uint256, uint256) {
+    37	    if (isArbitraryCallback(offer.callback) || isArbitraryCallback(takerCallback)) {
+    38	        env e;
+    39	        address dummy;
+    40	        havocCallback.callHavoc(e, dummy);
+    41	    }
+    42	    uint256 buyerAssets;
+    43	    uint256 sellerAssets;
+    44	    return (buyerAssets, sellerAssets);
+    45	}
+    46	
+    47	definition isArbitraryCallback(address callback) returns bool = callback != 0 && callback != currentContract;
+    48	
+    49	function arbitraryIds() returns bytes32[] {
+    50	    bytes32[] idsArray;
+    51	    return idsArray;
+    52	}
+    53	
+    54	function arbitraryAllocations(uint256 length) returns uint256[] {
+    55	    uint256[] allocations;
+    56	    require allocations.length == length, "durationAllocations returns length allocations";
+    57	    return allocations;
+    58	}
+    59	
+    60	// Market list properties proved in MarketIdsMidnightAdapter.spec.
+    61	function requireMarketIdsInvariants() {
+    62	    require currentContract.marketIds.length <= MAX_MARKETS(), "see marketIdsLengthBounded in MarketIdsMidnightAdapter.spec";
+    63	    require forall uint256 i. i < currentContract.marketIds.length => currentContract.marketData[currentContract.marketIds[i]].index == i, "see marketIdsIndex in MarketIdsMidnightAdapter.spec";
+    64	}
+    65	
+    66	// The adapter's net credit in Midnight can decrease at any time (sales, withdrawals, losses), so each read can return a lower value. It increases only when the adapter buys, which Midnight does before calling onBuy, checked as an entry point.
+    67	function cvlUpdatePositionView(bytes32 id, address user) returns (uint128, uint128, uint128) {
+    68	    uint128 credit;
+    69	    uint128 pendingFee;
+    70	    uint128 accruedFee;
+    71	    if (user == currentContract) {
+    72	        require credit - pendingFee <= ghostMidnightNetCredit[id], "Midnight net credit only increases in buys";
+    73	        if (credit >= pendingFee) ghostMidnightNetCredit[id] = assert_uint128(credit - pendingFee);
+    74	    }
+    75	    return (credit, pendingFee, accruedFee);
+    76	}
+    77	
+    78	// Midnight credits the bought units to the adapter before calling onBuy.
+    79	function increaseMidnightNetCredit(bytes32 marketId) {
+    80	    uint128 newNetCredit;
+    81	    ghostMidnightNetCredit[marketId] = newNetCredit;
+    82	}
+    83	
+    84	// Prove that stored net credit bounds Midnight net credit unless the market was force removed.
+    85	strong invariant midnightNetCreditBelowStoredNetCredit()
+    86	    forall bytes32 marketId. !currentContract.marketData[marketId].forceRemoved => ghostMidnightNetCredit[marketId] <= currentContract.marketData[marketId].netCredit
+    87	    {
+    88	        preserved onBuy(bytes32 marketId, MidnightAdapter.Market market, uint256 paidAssets, uint256 boughtCredit, uint256 buyPendingFeeIncrease, address buyer, bytes callbackData) with (env e) {
+    89	            // Midnight credits the adapter before calling onBuy, including when the adapter is the maker.
+    90	            // Exception: forceDeallocate sells the adapter's position, so the position does not increase. onBuy clears the enterGate bypass and refreshes the Midnight allowance.
+    91	            if (!currentContract.inForceDeallocate) {
+    92	                increaseMidnightNetCredit(marketId);
+    93	            }
+    94	        }
+    95	    }
+    96	
+    97	// Prove that a market with a non-zero stored net credit is in the list.
+    98	// This relies on midnightNetCreditBelowStoredNetCredit: onSell and deallocate store the adapter's net credit in Midnight without listing the market.
+    99	strong invariant nonZeroNetCreditIsListed()
+   100	    forall bytes32 marketId. currentContract.marketData[marketId].netCredit != 0 => currentContract.marketData[marketId].index < currentContract.marketIds.length && currentContract.marketIds[currentContract.marketData[marketId].index] == marketId
+   101	    {
+   102	        preserved {
+   103	            requireInvariant midnightNetCreditBelowStoredNetCredit();
+   104	            requireMarketIdsInvariants();
+   105	        }
+   106	        preserved onBuy(bytes32 marketId, MidnightAdapter.Market market, uint256 paidAssets, uint256 boughtCredit, uint256 buyPendingFeeIncrease, address buyer, bytes callbackData) with (env e) {
+   107	            requireInvariant midnightNetCreditBelowStoredNetCredit();
+   108	            requireMarketIdsInvariants();
+   109	        
+   110	            // forceDeallocate sells the adapter's position, so the position does not increase. onBuy clears the enterGate bypass and refreshes the Midnight allowance.
+   111	            if (!currentContract.inForceDeallocate) {
+   112	                increaseMidnightNetCredit(marketId);
+   113	            }
+   114	        }
+   115	    }
+
+================================================================================
+FILE: certora/specs/RatesMidnightAdapter.spec
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	
+     4	// Each rule assumes that a guardrail is not met, and checks that the call reverts.
+     5	methods {
+     6	    function maxTtm() external returns (uint128) envfree;
+     7	    function minNetBuyRate() external returns (uint128) envfree;
+     8	    function maxNetSellRate() external returns (uint128) envfree;
+     9	    function shortfallAllowance() external returns (uint128) envfree;
+    10	    function currentNetCredit(bytes32 marketId) internal returns (uint128) => liveNetCredit[marketId];
+    11	}
+    12	
+    13	persistent ghost mapping(bytes32 => uint128) liveNetCredit;
+    14	
+    15	definition WAD() returns mathint = 10 ^ 18;
+    16	
+    17	// Check that a buy reverts in a forceSellable market.
+    18	rule buyRevertsInForceSellableMarket(env e, bytes32 marketId, MidnightAdapter.Market market, uint256 paidAssets, uint256 boughtCredit, uint256 buyPendingFeeIncrease, address buyer, bytes callbackData) {
+    19	    require !currentContract.inForceDeallocate, "assume the adapter is not in forceDeallocate";
+    20	    require currentContract.marketData[marketId].forceSellable, "assume the market is forceSellable";
+    21	
+    22	    onBuy@withrevert(e, marketId, market, paidAssets, boughtCredit, buyPendingFeeIncrease, buyer, callbackData);
+    23	
+    24	    assert lastReverted;
+    25	}
+    26	
+    27	// Check that a buy reverts if the market is matured or its time to maturity is above maxTtm.
+    28	rule buyRevertsIfTtmOutOfBounds(env e, bytes32 marketId, MidnightAdapter.Market market, uint256 paidAssets, uint256 boughtCredit, uint256 buyPendingFeeIncrease, address buyer, bytes callbackData) {
+    29	    require !currentContract.inForceDeallocate, "assume the adapter is not in forceDeallocate";
+    30	    mathint ttm = market.maturity - e.block.timestamp;
+    31	    require ttm <= 0 || ttm > maxTtm(), "assume the time to maturity is out of bounds";
+    32	
+    33	    onBuy@withrevert(e, marketId, market, paidAssets, boughtCredit, buyPendingFeeIncrease, buyer, callbackData);
+    34	
+    35	    assert lastReverted;
+    36	}
+    37	
+    38	// Check that a buy reverts if its net rate is below minNetBuyRate.
+    39	rule buyRevertsIfNetRateTooLow(env e, bytes32 marketId, MidnightAdapter.Market market, uint256 paidAssets, uint256 boughtCredit, uint256 buyPendingFeeIncrease, address buyer, bytes callbackData) {
+    40	    require !currentContract.inForceDeallocate, "assume the adapter is not in forceDeallocate";
+    41	    mathint ttm = market.maturity - e.block.timestamp;
+    42	    mathint boughtNetCredit = boughtCredit - buyPendingFeeIncrease;
+    43	
+    44	    require (boughtNetCredit - paidAssets) * WAD() < minNetBuyRate() * ttm * paidAssets, "assume the net rate is below minNetBuyRate";
+    45	
+    46	    onBuy@withrevert(e, marketId, market, paidAssets, boughtCredit, buyPendingFeeIncrease, buyer, callbackData);
+    47	
+    48	    assert lastReverted;
+    49	}
+    50	
+    51	// Check that a sale in a forceSellable market reverts if its price is below minForceSellPrice.
+    52	rule forceSaleRevertsIfPriceTooLow(env e, bytes32 marketId, MidnightAdapter.Market market, uint256 sellerAssets, uint256 soldCredit, uint256 sellPendingFeeDecrease, address seller, address receiver, bytes callbackData) {
+    53	    mathint soldNetCredit = soldCredit - sellPendingFeeDecrease;
+    54	    require currentContract.marketData[marketId].forceSellable, "assume the market is forceSellable";
+    55	    require sellerAssets * WAD() < soldNetCredit * currentContract.marketData[marketId].minForceSellPrice, "assume the price is below minForceSellPrice";
+    56	
+    57	    onSell@withrevert(e, marketId, market, sellerAssets, soldCredit, sellPendingFeeDecrease, seller, receiver, callbackData);
+    58	
+    59	    assert lastReverted;
+    60	}
+    61	
+    62	// Check that a sale in a market that is not forceSellable reverts if its net rate is above maxNetSellRate.
+    63	rule saleRevertsIfNetRateTooHigh(env e, bytes32 marketId, MidnightAdapter.Market market, uint256 sellerAssets, uint256 soldCredit, uint256 sellPendingFeeDecrease, address seller, address receiver, bytes callbackData) {
+    64	    mathint ttm = market.maturity > e.block.timestamp ? market.maturity - e.block.timestamp : 0;
+    65	    mathint soldNetCredit = soldCredit - sellPendingFeeDecrease;
+    66	    require !currentContract.marketData[marketId].forceSellable, "assume the market is not forceSellable";
+    67	    require sellerAssets * (WAD() + maxNetSellRate() * ttm) < soldNetCredit * WAD(), "assume the net rate is above maxNetSellRate";
+    68	
+    69	    onSell@withrevert(e, marketId, market, sellerAssets, soldCredit, sellPendingFeeDecrease, seller, receiver, callbackData);
+    70	
+    71	    assert lastReverted;
+    72	}
+    73	
+    74	// Check that a sale in a market that is not forceSellable reverts if its shortfall exceeds shortfallAllowance.
+    75	rule saleRevertsIfShortfallAboveAllowance(env e, bytes32 marketId, MidnightAdapter.Market market, uint256 sellerAssets, uint256 soldCredit, uint256 sellPendingFeeDecrease, address seller, address receiver, bytes callbackData) {
+    76	    mathint ttm = market.maturity > e.block.timestamp ? market.maturity - e.block.timestamp : 0;
+    77	    mathint soldNetCredit = soldCredit - sellPendingFeeDecrease;
+    78	    require !currentContract.marketData[marketId].forceSellable, "assume the market is not forceSellable";
+    79	    mathint newNetCredit = liveNetCredit[marketId];
+    80	    mathint discount = WAD() + currentContract.marketData[marketId].netRate * ttm;
+    81	    mathint soldAmortizedValue = (newNetCredit + soldNetCredit) * WAD() / discount - newNetCredit * WAD() / discount;
+    82	    require soldAmortizedValue - sellerAssets > shortfallAllowance(), "assume the shortfall exceeds shortfallAllowance";
+    83	
+    84	    onSell@withrevert(e, marketId, market, sellerAssets, soldCredit, sellPendingFeeDecrease, seller, receiver, callbackData);
+    85	
+    86	    assert lastReverted;
+    87	}
+
+================================================================================
+FILE: certora/specs/ReentrancyMidnightAdapter.spec
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	
+     4	// With optimistic_loop and loop_iter 2, longer loops preserve the relevant call/store ordering.
+     5	// onSell's scanning loop only makes static calls, and its rate-update loop makes no external calls.
+     6	// onBuy's duration-cap calls occur after the last adapter store, so additional iterations cannot introduce a call between stores.
+     7	
+     8	// VaultV2 and Midnight are in the scene only to name the selectors of the ignored calls. They are not linked, so the calls of the adapter stay unresolved.
+     9	using VaultV2 as VaultV2;
+    10	using Midnight as Midnight;
+    11	
+    12	methods {
+    13	    function multicall(bytes[]) external => HAVOC_ALL DELETE;
+    14	}
+    15	
+    16	// True when at least one slot was written.
+    17	persistent ghost bool storageChanged;
+    18	
+    19	// True when at least one CALL is executed after a storage change.
+    20	persistent ghost bool hasCallAfterStore;
+    21	
+    22	// True when at least one slot is changed after a CALL is executed after a storage change.
+    23	persistent ghost bool unsafeCall;
+    24	
+    25	hook ALL_SSTORE(uint _, uint _) {
+    26	    storageChanged = true;
+    27	    if (hasCallAfterStore) {
+    28	        unsafeCall = true;
+    29	    }
+    30	}
+    31	
+    32	// Writes to transient slot 0 are ignored. This slot holds inForceDeallocate and admitting.
+    33	// A force deallocation sets them before Midnight's take, because the callbacks of this take read them, and it stores the net credit after the take.
+    34	hook ALL_TSTORE(uint loc, uint _) {
+    35	    if (loc != 0) {
+    36	        storageChanged = true;
+    37	        if (hasCallAfterStore) {
+    38	            unsafeCall = true;
+    39	        }
+    40	    }
+    41	}
+    42	
+    43	// These two calls are assumed to not re-enter the adapter.
+    44	// The vault's accrueInterest only makes static calls. onBuy calls it after it sets the in-progress buy and before it clears it.
+    45	// Midnight's withdraw only calls the loan token, required to be the vault's asset. A self-funded onBuy calls it after it stores the bought market and before it stores the net credit of the funding market.
+    46	hook CALL(uint256 _, address _, uint256 _, uint256 _, uint256 _, uint256 _, uint256 _) uint256 _ {
+    47	    if (storageChanged && selector != sig:VaultV2.accrueInterest().selector && selector != sig:Midnight.withdraw(Midnight.Market, uint256, address, address).selector) {
+    48	        hasCallAfterStore = true;
+    49	    }
+    50	}
+    51	
+    52	// Check that calls are either before the first store or after the last store.
+    53	rule reentrancySafe(method f, env e, calldataarg data) {
+    54	    require(!storageChanged && !hasCallAfterStore && !unsafeCall, "set up the initial ghost state");
+    55	    f(e, data);
+    56	    assert !unsafeCall;
+    57	}
+
+================================================================================
+FILE: certora/specs/ReentrancyViewMidnightAdapter.spec
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	
+     4	// With optimistic_loop and loop_iter 2, longer loops preserve the relevant static-call/store ordering.
+     5	// onSell's scanning loop only calls the exempt liquidationLocked, lossFactor and updatePositionView getters, and its rate-update loop makes no external calls.
+     6	// onBuy's duration-cap calls occur after the last adapter store, so additional iterations cannot introduce a non-exempt static call between stores.
+     7	
+     8	// Midnight and the enter gate contracts are in the scene only to name the selectors of the ignored static calls. They are not linked, so the calls of the adapter stay unresolved.
+     9	using Midnight as Midnight;
+    10	using IKRCompatibleEnterGateFactory as IKRCompatibleEnterGateFactory;
+    11	using IKRCompatibleEnterGate as IKRCompatibleEnterGate;
+    12	
+    13	methods {
+    14	    function multicall(bytes[]) external => HAVOC_ALL DELETE;
+    15	}
+    16	
+    17	// True when at least one slot was written.
+    18	persistent ghost bool storageChanged;
+    19	
+    20	// True when at least one STATICCALL is executed after a storage change.
+    21	persistent ghost bool staticCallAfterStore;
+    22	
+    23	// True when at least one slot is changed after a STATICCALL is executed after a storage change.
+    24	persistent ghost bool staticCallUnsafe;
+    25	
+    26	hook ALL_SSTORE(uint _, uint _) {
+    27	    storageChanged = true;
+    28	    if (staticCallAfterStore) {
+    29	        staticCallUnsafe = true;
+    30	    }
+    31	}
+    32	
+    33	hook ALL_TSTORE(uint _, uint _) {
+    34	    storageChanged = true;
+    35	    if (staticCallAfterStore) {
+    36	        staticCallUnsafe = true;
+    37	    }
+    38	}
+    39	
+    40	// These six static calls are assumed to not re-enter the adapter.
+    41	// updatePositionView, liquidationLocked and lossFactor: sound because they make no calls.
+    42	// why do we need it:
+    43	// - onSell reads the three of them between the store of the sold market and the stores of the reduced rates.
+    44	// - A self-funded onBuy reads liquidationLocked and updatePositionView between the stores of the bought market and the store of the funding market.
+    45	// - forceDeallocate reads updatePositionView between the writes of inForceDeallocate and admitting and the store of the net credit.
+    46	// The enter gate factory's isCreated and the enter gate's admitEnabled and admitterFactory: sound because they are assumed to not re-enter.
+    47	// Needed because onBuy reads them for a new market between the stores of this market and the reset of the in-progress buy.
+    48	hook STATICCALL(uint256 _, address _, uint256 _, uint256 _, uint256 _, uint256 _) uint256 _ {
+    49	    if (
+    50	        storageChanged
+    51	            && selector != sig:Midnight.updatePositionView(Midnight.Market, bytes32, address).selector
+    52	            && selector != sig:Midnight.liquidationLocked(bytes32, address).selector
+    53	            && selector != sig:Midnight.lossFactor(bytes32).selector
+    54	            && selector != sig:IKRCompatibleEnterGateFactory.isCreated(address).selector
+    55	            && selector != sig:IKRCompatibleEnterGate.admitEnabled().selector
+    56	            && selector != sig:IKRCompatibleEnterGate.admitterFactory(address).selector
+    57	    ) {
+    58	        staticCallAfterStore = true;
+    59	    }
+    60	}
+    61	
+    62	// Check that static calls are either before the first store or after the last store.
+    63	rule reentrancyViewSafe(method f, env e, calldataarg data) {
+    64	    require(!storageChanged && !staticCallAfterStore && !staticCallUnsafe, "set up the initial ghost state");
+    65	    f(e, data);
+    66	    assert !staticCallUnsafe;
+    67	}
+
+================================================================================
+FILE: src/adapters/midnight/MidnightAdapter.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity 0.8.37;
+     4	
+     5	import {IMidnight, Offer, Market} from "../../../lib/midnight/src/interfaces/IMidnight.sol";
+     6	import {IRatifier} from "../../../lib/midnight/src/interfaces/IRatifier.sol";
+     7	import {IdLib} from "../../../lib/midnight/src/libraries/IdLib.sol";
+     8	import {CALLBACK_SUCCESS} from "../../../lib/midnight/src/libraries/ConstantsLib.sol";
+     9	import {IERC20} from "../../interfaces/IERC20.sol";
+    10	import {SafeERC20Lib} from "../../libraries/SafeERC20Lib.sol";
+    11	import {MathLib} from "../../libraries/MathLib.sol";
+    12	import {WAD} from "../../libraries/ConstantsLib.sol";
+    13	import {IVaultV2} from "../../interfaces/IVaultV2.sol";
+    14	import {IMidnightAdapterBase, IMidnightAdapterStaticTyping, MarketData} from "./interfaces/IMidnightAdapter.sol";
+    15	import {PackedDurationsLib} from "./libraries/PackedDurationsLib.sol";
+    16	import {IIKRCompatibleEnterGate} from "./gates/interfaces/IIKRCompatibleEnterGate.sol";
+    17	import {IEnterGateFactory} from "./gates/interfaces/IEnterGateFactory.sol";
+    18	
+    19	/// VALUATION
+    20	/// @dev Approximates held assets by discounting the net credit of each market at a constant simple net rate until maturity.
+    21	/// @dev Amortized values of held net credit are rounded down, as in realAssets.
+    22	/// @dev Rates are rounded down on buys and sales, which can accrue some interest earlier.
+    23	/// @dev On sales with a shortfall, each market's target amortized value is rounded up so that the rate reductions cover the whole shortfall, which can also accrue some interest earlier.
+    24	/// @dev Tokens with an expensive smallest unit (e.g. WBTC, cbBTC, 2-decimal stablecoins) are not supported: rounding and 0-asset buys can accrue significant interest too early.
+    25	/// @dev Losses are immediately accounted in realAssets() minus a discount applied to the remaining interest to be earned, in proportion to the relative sizes of the loss and the adapter's position in the market hit by the loss.
+    26	/// @dev Markets with a zero loss factor use stored net credit; otherwise realAssets reads it from Midnight.
+    27	///
+    28	/// ROLES
+    29	/// @dev The adapter must have the allocator role in its parent vault to buy.
+    30	/// @dev The adapter must have the allocator or sentinel role to sell (except through forceDeallocate), to call forceRemove and to self-fund buys.
+    31	/// @dev This adapter must not be used as the vault's liquidity adapter: allocate only accepts self-reported changes, so deposits would revert.
+    32	/// @dev Sub-ratifiers define which offers are authorized.
+    33	/// @dev The sentinel can only remove sub-ratifiers.
+    34	///
+    35	/// BUYING
+    36	/// @dev Buy offers must set callbackData to abi.encode(adapter, data) to select where the liquidity will be deallocated, to abi.encode(address(0), "") to pull the liquidity from the vault's idle funds, or to abi.encode(address(this), abi.encode(market)) to withdraw from a Midnight market on the adapter.
+    37	/// @dev For self-funding, data is abi.encode(fundingMarket).
+    38	/// @dev Sub-ratifiers can constrain the funding source of maker buys if needed.
+    39	///
+    40	/// SELLING
+    41	/// @dev A sale has a shortfall when the proceeds are less than the amortized value of the sold net credit.
+    42	/// @dev A non-forceSellable shortfall reduces remaining interest proportionally across all markets by decreasing their rates, so the adapter's amortized value decreases only by the received assets.
+    43	/// @dev ForceSellable sales do not reduce rates; they realize shortfalls as instant losses.
+    44	/// @dev A sale with a shortfall reverts while another market has a sale in progress, since that market's stored net credit is stale.
+    45	/// @dev Bad debt that is visible in onSell is applied before the shortfall.
+    46	/// @dev This includes bad debt realized during the sale (e.g. in the buyer callback), which then overvalues the market by at most the shortfall right after the sale, and by zero at maturity.
+    47	///
+    48	/// FORCE DEALLOCATE
+    49	/// @dev The caller must be the taker, or be authorized by the taker on Midnight.
+    50	/// @dev The taker must hold at least 1 share of the parent vault and can then forceDeallocate as much as the penalty allows.
+    51	/// @dev The taker must have authorized the adapter on Midnight, since the adapter takes its own sell offer on behalf of the taker.
+    52	///
+    53	/// ALLOCATOR GUARDRAILS
+    54	/// @dev minNetBuyRate, maxNetSellRate, shortfallAllowance and minForceSellPrice help the curator set guardrails for allocators.
+    55	/// @dev Relaxing these guardrails is timelocked, but these timelocks are not hard guarantees on future interest for depositors.
+    56	/// @dev These timelocks are not needed for the adapter to be non-custodial.
+    57	/// @dev Sales in forceSellable markets ignore maxNetSellRate and shortfallAllowance, and are bounded by minForceSellPrice instead.
+    58	///
+    59	/// CAPS
+    60	/// @dev Midnight positions fill caps with their stored net credit, not their discounted book value.
+    61	/// @dev When enabled, relative caps compare this face value with recorded total assets, which use book value for Midnight positions.
+    62	/// @dev When trading between adapters of the same vault, caps can be transiently exceeded and make the trade revert.
+    63	///
+    64	/// DURATION CAPS
+    65	/// @dev Durations can be used to cap the amount of credit above specific TTMs.
+    66	/// @dev The caps of a duration are the vault's caps of the id keccak256(abi.encode("this/duration", adapter, duration)).
+    67	/// @dev A position counts toward every duration <= its current remaining time to maturity.
+    68	/// @dev The vault does not store the allocations of duration ids. The adapter stores them instead and enforces the caps as well.
+    69	/// @dev The adapter checks these caps against the stored net credit, which is an upper bound of the exposure at each check.
+    70	/// @dev Unlike the vault's ids, duration ids do not require a non-zero allocation on deallocation.
+    71	/// @dev A duration of 0 can effectively always be used, through adapterId, since it means capping all Midnight markets.
+    72	///
+    73	/// ENTER GATE
+    74	/// @dev When configured with an enter gate factory, the adapter can temporarily allow buyers to increase their credit in its registered gates by calling `admit`, and it clears that admission from its own buyer callback, before Midnight transfers the loan token.
+    75	/// @dev With enterGateFactory set, the adapter can only enter gated markets whose gate was created by enterGateFactory, has admission enabled and lists the adapter's factory in admitterFactory.
+    76	/// @dev Gates created by enterGateFactory must not reenter the adapter, directly or indirectly, on `admit` or `unadmit`.
+    77	/// @dev If enterGateFactory is not IKRCompatibleEnterGateFactory, the adapter may enter gated markets that do not allow in-kind redemptions, and this action cannot be put behind a timelock. In particular, with enterGateFactory = address(0), no restriction is put on the enter gate of the adapter's markets.
+    78	///
+    79	/// TIMELOCKS
+    80	/// @dev Before adding the adapter to the vault, its timelocks must be properly set and no unsafe actions may be pending.
+    81	/// @dev To preserve the vault's non-custodial guarantees, increaseMaxTtm, setForceSellable and forceRemove must be timelocked long enough for depositors to exit.
+    82	/// @dev The system is the same as the one used in VaultV2. Dev comments in VaultV2.sol on timelocks also apply here.
+    83	///
+    84	/// TOKEN REQUIREMENTS
+    85	/// @dev The loan token is the parent vault's asset and must satisfy its token requirements. It must also not re-enter the adapter on transfer or transferFrom.
+    86	///
+    87	/// MISC
+    88	/// @dev MidnightAdapters of the same vault, directly or through nested vaults, might not be able to trade with each other, as the buyer's onBuy accrues interest on the vault mid-sale.
+    89	contract MidnightAdapter is IMidnightAdapterStaticTyping {
+    90	    using MathLib for uint256;
+    91	    using MathLib for uint40;
+    92	    using PackedDurationsLib for bytes32;
+    93	
+    94	    /* CONSTANTS */
+    95	
+    96	    /// @dev Fillable with dust takes.
+    97	    uint256 public constant MAX_MARKETS = 250;
+    98	    uint256 public constant MAX_DURATIONS = 8;
+    99	
+   100	    /* IMMUTABLES */
+   101	
+   102	    address public immutable factory;
+   103	    address public immutable asset;
+   104	    address public immutable parentVault;
+   105	    address public immutable midnight;
+   106	    address public immutable enterGateFactory;
+   107	    bytes32 public immutable adapterId;
+   108	    /// @dev Sorted in ascending order.
+   109	    bytes32 public immutable packedDurations;
+   110	    uint256 public immutable durationsLength;
+   111	
+   112	    /* TRANSIENT STORAGE */
+   113	
+   114	    /// @dev Set to true during forceDeallocate's take, cleared in the buy callback.
+   115	    bool public transient inForceDeallocate;
+   116	    /// @dev Set to true after admitting the taker of forceDeallocate's take, cleared in the buy callback.
+   117	    bool public transient admitting;
+   118	    /// @dev Pre-buy net credit and net rate of the market being bought, used by realAssets during onBuy, before allocate.
+   119	    bytes32 public transient inProgressBuyMarketId;
+   120	    uint256 public transient inProgressBuyNetCredit;
+   121	    uint64 public transient inProgressBuyNetRate;
+   122	
+   123	    /* TIMELOCKS STORAGE */
+   124	
+   125	    mapping(bytes4 selector => uint256) public timelock;
+   126	    mapping(bytes4 selector => bool) public abdicated;
+   127	    mapping(bytes data => uint256) public executableAt;
+   128	
+   129	    /* ADAPTER STORAGE */
+   130	
+   131	    address public skimRecipient;
+   132	    mapping(address subRatifier => bool) public isSubRatifier;
+   133	
+   134	    bytes32[] public marketIds;
+   135	    /// @dev Net credit last reported to the vault's caps.
+   136	    mapping(bytes32 marketId => MarketData) public marketData;
+   137	
+   138	    uint128 public maxTtm;
+   139	    /// @dev Minimum net rate implied by a maker or taker buy, relative to the paid assets.
+   140	    uint128 public minNetBuyRate;
+   141	    /// @dev Maximum rate implied by a maker or taker sale, relative to the received assets.
+   142	    /// @dev Sale proceeds are measured after settlement fees, so taker sales at price 1 can fail this check.
+   143	    /// @dev Superseded by minForceSellPrice for forceSellable markets.
+   144	    uint128 public maxNetSellRate;
+   145	    /// @dev Total shortfall that sales can still incur. Each sale with a shortfall consumes it.
+   146	    /// @dev Rounding target amortized values up and rates down can reduce interest by slightly more than the shortfall consumed.
+   147	    /// @dev Superseded by minForceSellPrice for forceSellable markets.
+   148	    uint128 public shortfallAllowance;
+   149	
+   150	    /* CONSTRUCTOR */
+   151	
+   152	    constructor(address _parentVault, address _midnight, uint256[] memory _durations, address _enterGateFactory) {
+   153	        factory = msg.sender;
+   154	        asset = IVaultV2(_parentVault).asset();
+   155	        parentVault = _parentVault;
+   156	        midnight = _midnight;
+   157	        enterGateFactory = _enterGateFactory;
+   158	        IMidnight(_midnight).setIsAuthorized(address(this), true, address(this));
+   159	        adapterId = keccak256(abi.encode("this", address(this)));
+   160	
+   161	        require(_durations.length <= MAX_DURATIONS, TooManyDurations());
+   162	        uint256 previousDuration;
+   163	        for (uint256 i = 0; i < _durations.length; i++) {
+   164	            require(_durations[i] > previousDuration, DurationsNotIncreasing());
+   165	            require(_durations[i] <= type(uint32).max, DurationTooHigh());
+   166	            previousDuration = _durations[i];
+   167	        }
+   168	        packedDurations = PackedDurationsLib.pack(_durations);
+   169	        durationsLength = _durations.length;
+   170	        emit Constructor(_parentVault, _midnight, _durations, _enterGateFactory);
+   171	    }
+   172	
+   173	    /* MULTICALL */
+   174	
+   175	    /// @dev Useful for EOAs to batch curator and allocator calls.
+   176	    /// @dev Does not return anything, because accounts who would use the return data would be contracts, which can do the multicall themselves.
+   177	    function multicall(bytes[] calldata data) external {
+   178	        for (uint256 i = 0; i < data.length; i++) {
+   179	            (bool success, bytes memory returnData) = address(this).delegatecall(data[i]);
+   180	            if (!success) {
+   181	                assembly ("memory-safe") {
+   182	                    revert(add(32, returnData), mload(returnData))
+   183	                }
+   184	            }
+   185	        }
+   186	    }
+   187	
+   188	    /* TIMELOCK FUNCTIONS */
+   189	
+   190	    /// @dev Will revert if the timelock value is type(uint256).max or any value that overflows when added to the block timestamp.
+   191	    function submit(bytes calldata data) external {
+   192	        require(isCurator(msg.sender), NotAuthorized());
+   193	        // 68 bytes = 4-byte selector + two 32-byte arguments for increaseTimelock/decreaseTimelock.
+   194	        require(data.length <= 68, DataTooLong());
+   195	        require(executableAt[data] == 0, DataAlreadyPending());
+   196	
+   197	        // forge-lint: disable-next-item(unsafe-typecast) we explicitly want only the first bytes4.
+   198	        bytes4 selector = bytes4(data);
+   199	        // forge-lint: disable-next-item(unsafe-typecast) we explicitly want only the second bytes4.
+   200	        uint256 _timelock = selector == IMidnightAdapterBase.decreaseTimelock.selector
+   201	            ? timelock[bytes4(data[4:8])]
+   202	            : timelock[selector];
+   203	        uint256 _executableAt = block.timestamp + _timelock;
+   204	        executableAt[data] = _executableAt;
+   205	        emit Submit(selector, data, _executableAt);
+   206	    }
+   207	
+   208	    function timelocked() internal {
+   209	        // forge-lint: disable-next-item(unsafe-typecast) we explicitly want only the first bytes4.
+   210	        bytes4 selector = bytes4(msg.data);
+   211	        uint256 _executableAt = executableAt[msg.data];
+   212	        require(_executableAt != 0, DataNotTimelocked());
+   213	        require(block.timestamp >= _executableAt, TimelockNotExpired());
+   214	        require(!abdicated[selector], Abdicated());
+   215	        executableAt[msg.data] = 0;
+   216	        emit Accept(selector, msg.data);
+   217	    }
+   218	
+   219	    function revoke(bytes calldata data) external {
+   220	        require(isCurator(msg.sender) || isSentinel(msg.sender), NotAuthorized());
+   221	        require(executableAt[data] != 0, DataNotTimelocked());
+   222	        executableAt[data] = 0;
+   223	        // forge-lint: disable-next-item(unsafe-typecast) we explicitly want only the first bytes4.
+   224	        bytes4 selector = bytes4(data);
+   225	        emit Revoke(msg.sender, selector, data);
+   226	    }
+   227	
+   228	    /// @dev This function requires great caution because it can irreversibly disable submit for a selector.
+   229	    /// @dev Existing pending operations submitted before increasing a timelock can still be executed at the initial executableAt.
+   230	    function increaseTimelock(bytes4 selector, uint256 newDuration) external {
+   231	        timelocked();
+   232	        require(selector != IMidnightAdapterBase.decreaseTimelock.selector, AutomaticallyTimelocked());
+   233	        require(newDuration >= timelock[selector], TimelockNotIncreasing());
+   234	
+   235	        timelock[selector] = newDuration;
+   236	        emit IncreaseTimelock(selector, newDuration);
+   237	    }
+   238	
+   239	    function decreaseTimelock(bytes4 selector, uint256 newDuration) external {
+   240	        timelocked();
+   241	        require(selector != IMidnightAdapterBase.decreaseTimelock.selector, AutomaticallyTimelocked());
+   242	        require(newDuration <= timelock[selector], TimelockNotDecreasing());
+   243	
+   244	        timelock[selector] = newDuration;
+   245	        emit DecreaseTimelock(selector, newDuration);
+   246	    }
+   247	
+   248	    /// @dev This function requires great caution because it will irreversibly disable execution of a selector.
+   249	    /// @dev Existing pending operations submitted before abdicating can not be executed either.
+   250	    function abdicate(bytes4 selector) external {
+   251	        timelocked();
+   252	        abdicated[selector] = true;
+   253	        emit Abdicate(selector);
+   254	    }
+   255	
+   256	    /* TIMELOCKED CURATOR SETTINGS */
+   257	
+   258	    function increaseMaxTtm(uint256 newMaxTtm) external {
+   259	        timelocked();
+   260	        require(newMaxTtm >= maxTtm, MaxTtmTooLow());
+   261	        maxTtm = newMaxTtm.toUint128();
+   262	        emit IncreaseMaxTtm(newMaxTtm);
+   263	    }
+   264	
+   265	    function decreaseMaxTtm(uint256 newMaxTtm) external {
+   266	        require(isCurator(msg.sender) || isSentinel(msg.sender), NotAuthorized());
+   267	        require(newMaxTtm <= maxTtm, MaxTtmTooHigh());
+   268	        maxTtm = newMaxTtm.toUint128();
+   269	        emit DecreaseMaxTtm(msg.sender, newMaxTtm);
+   270	    }
+   271	
+   272	    /// @dev When submitting setForceSellable, it's recommended to put the cap of at least one of the market's ids (e.g. the caps of the id of a broken collateral) to zero, to avoid allocators buying in the market just before it becomes force sellable.
+   273	    function setForceSellable(bytes32 marketId) external {
+   274	        timelocked();
+   275	        marketData[marketId].forceSellable = true;
+   276	        emit SetForceSellable(marketId);
+   277	    }
+   278	
+   279	    function unsetForceSellable(bytes32 marketId) external {
+   280	        require(isCurator(msg.sender) || isSentinel(msg.sender), NotAuthorized());
+   281	        marketData[marketId].forceSellable = false;
+   282	        emit UnsetForceSellable(msg.sender, marketId);
+   283	    }
+   284	
+   285	    function setSkimRecipient(address newSkimRecipient) external {
+   286	        timelocked();
+   287	        skimRecipient = newSkimRecipient;
+   288	        emit SetSkimRecipient(newSkimRecipient);
+   289	    }
+   290	
+   291	    function increaseMinNetBuyRate(uint256 newMinNetBuyRate) external {
+   292	        require(isCurator(msg.sender), NotAuthorized());
+   293	        require(newMinNetBuyRate >= minNetBuyRate, MinNetBuyRateTooLow());
+   294	        minNetBuyRate = newMinNetBuyRate.toUint128();
+   295	        emit IncreaseMinNetBuyRate(newMinNetBuyRate);
+   296	    }
+   297	
+   298	    function decreaseMinNetBuyRate(uint256 newMinNetBuyRate) external {
+   299	        timelocked();
+   300	        require(newMinNetBuyRate <= minNetBuyRate, MinNetBuyRateTooHigh());
+   301	        minNetBuyRate = newMinNetBuyRate.toUint128();
+   302	        emit DecreaseMinNetBuyRate(newMinNetBuyRate);
+   303	    }
+   304	
+   305	    function increaseShortfallAllowance(uint256 allowanceIncrease) external {
+   306	        timelocked();
+   307	        uint128 newShortfallAllowance = (shortfallAllowance + allowanceIncrease).toUint128();
+   308	        shortfallAllowance = newShortfallAllowance;
+   309	        emit IncreaseShortfallAllowance(newShortfallAllowance);
+   310	    }
+   311	
+   312	    /// @dev Floors at zero so that a sale consuming allowance cannot cause a pending decrease to revert.
+   313	    function decreaseShortfallAllowance(uint256 allowanceDecrease) external {
+   314	        require(isCurator(msg.sender), NotAuthorized());
+   315	        uint128 newShortfallAllowance = uint256(shortfallAllowance).zeroFloorSub(allowanceDecrease).toUint128();
+   316	        shortfallAllowance = newShortfallAllowance;
+   317	        emit DecreaseShortfallAllowance(newShortfallAllowance);
+   318	    }
+   319	
+   320	    function increaseMaxNetSellRate(uint256 newMaxNetSellRate) external {
+   321	        timelocked();
+   322	        require(newMaxNetSellRate >= maxNetSellRate, MaxNetSellRateTooLow());
+   323	        maxNetSellRate = newMaxNetSellRate.toUint128();
+   324	        emit IncreaseMaxNetSellRate(newMaxNetSellRate);
+   325	    }
+   326	
+   327	    function decreaseMaxNetSellRate(uint256 newMaxNetSellRate) external {
+   328	        require(isCurator(msg.sender), NotAuthorized());
+   329	        require(newMaxNetSellRate <= maxNetSellRate, MaxNetSellRateTooHigh());
+   330	        maxNetSellRate = newMaxNetSellRate.toUint128();
+   331	        emit DecreaseMaxNetSellRate(newMaxNetSellRate);
+   332	    }
+   333	
+   334	    function setMinForceSellPrice(bytes32 marketId, uint256 newMinForceSellPrice) external {
+   335	        require(isCurator(msg.sender), NotAuthorized());
+   336	        marketData[marketId].minForceSellPrice = newMinForceSellPrice;
+   337	        emit SetMinForceSellPrice(marketId, newMinForceSellPrice);
+   338	    }
+   339	
+   340	    /* ALLOCATOR FUNCTIONS */
+   341	
+   342	    function setConsumed(bytes32 group, uint128 amount) external {
+   343	        require(isAllocator(msg.sender) || isSentinel(msg.sender), NotAuthorized());
+   344	        IMidnight(midnight).setConsumed(group, amount, address(this));
+   345	        emit SetConsumed(msg.sender, group, amount);
+   346	    }
+   347	
+   348	    function setIsSubRatifier(address subRatifier, bool newIsSubRatifier) external {
+   349	        require(isAllocator(msg.sender) || (!newIsSubRatifier && isSentinel(msg.sender)), NotAuthorized());
+   350	        isSubRatifier[subRatifier] = newIsSubRatifier;
+   351	        emit SetIsSubRatifier(msg.sender, subRatifier, newIsSubRatifier);
+   352	    }
+   353	
+   354	    /* OPERATIONS */
+   355	
+   356	    function take(Offer memory offer, bytes calldata ratifierData, uint256 units, bytes calldata takerCallbackData)
+   357	        external
+   358	    {
+   359	        require(isAllocator(msg.sender), NotAuthorized());
+   360	        require(offer.market.loanToken == asset, LoanAssetMismatch());
+   361	        require(!liquidationLocked(IdLib.toId(offer.market)), SellInProgress());
+   362	        emit Take(msg.sender);
+   363	        IMidnight(midnight)
+   364	            .take(
+   365	                offer,
+   366	                ratifierData,
+   367	                units,
+   368	                address(this),
+   369	                offer.buy ? address(this) : address(0),
+   370	                address(this),
+   371	                takerCallbackData
+   372	            );
+   373	    }
+   374	
+   375	    /// @dev Irreversibly removes a market without moving its Midnight credit.
+   376	    /// @dev Buys, withdrawals, sales and force deallocations of the market then revert.
+   377	    /// @dev When submitting forceRemove, it's recommended to put the cap of at least one of the market's ids (e.g. the caps of the id of a broken collateral) to zero, to avoid allocators buying in the market just before it is force removed.
+   378	    function forceRemove(bytes32 marketId) external {
+   379	        timelocked();
+   380	        MarketData storage _marketData = marketData[marketId];
+   381	        uint256 oldNetCredit = _marketData.netCredit;
+   382	        _marketData.netCredit = 0;
+   383	        _marketData.forceRemoved = true;
+   384	        emit ForceRemove(marketId, oldNetCredit);
+   385	        if (oldNetCredit > 0) {
+   386	            removeMarket(marketId);
+   387	            Market memory market = IMidnight(midnight).toMarket(marketId);
+   388	            // forge-lint: disable-next-item(unsafe-typecast) net credit fits in uint128.
+   389	            IVaultV2(parentVault).deallocate(address(this), abi.encode(ids(market), -int256(oldNetCredit)), 0);
+   390	        }
+   391	    }
+   392	
+   393	    /// @dev Skims the adapter's balance of `token` and sends it to `skimRecipient`.
+   394	    /// @dev This is useful to handle rewards that the adapter has earned.
+   395	    function skim(address token) external {
+   396	        require(msg.sender == skimRecipient, NotAuthorized());
+   397	        uint256 balance = IERC20(token).balanceOf(address(this));
+   398	        SafeERC20Lib.safeTransfer(token, skimRecipient, balance);
+   399	        emit Skim(token, balance);
+   400	    }
+   401	
+   402	    /* VAULT INTERFACE */
+   403	
+   404	    /// @dev Called by this adapter from a buy callback to update the vault's allocations.
+   405	    /// @dev Returns the bought market's ids and the change in the adapter's net credit in this market.
+   406	    function allocate(bytes memory data, uint256, bytes4, address sender)
+   407	        external
+   408	        view
+   409	        returns (bytes32[] memory, int256)
+   410	    {
+   411	        require(msg.sender == parentVault, NotAuthorized());
+   412	        require(sender == address(this), SelfAllocationOnly());
+   413	        returnExactBytes(data);
+   414	    }
+   415	
+   416	    /// @dev Called by anyone through forceDeallocate. The adapter sells credit of the given market to the given taker at face value plus the settlement fee, paid by the sender.
+   417	    /// @dev Called by an allocator or sentinel through deallocate: withdraws `assets` from the given market (`abi.encode(market)`) to the vault.
+   418	    /// @dev Called by this adapter from a sell callback or a self-funded buy callback: `data` is already ABI-encoded `(bytes32[] ids, int256 change)`.
+   419	    /// @dev If the market's enter gate comes from enterGateFactory, the adapter admits the taker in it during the sale.
+   420	    /// @dev Returns the market's ids and the change in the adapter's net credit in this market.
+   421	    function deallocate(bytes calldata data, uint256 assets, bytes4 selector, address sender)
+   422	        external
+   423	        returns (bytes32[] memory, int256)
+   424	    {

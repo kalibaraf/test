@@ -1,0 +1,1500 @@
+   425	        require(msg.sender == parentVault, NotAuthorized());
+   426	        SafeERC20Lib.forceApproveMax(asset, parentVault);
+   427	        if (selector == IVaultV2.forceDeallocate.selector) {
+   428	            (Market memory market, address taker) = abi.decode(data, (Market, address));
+   429	            require(taker == sender || IMidnight(midnight).isAuthorized(taker, sender), NotAuthorized());
+   430	            require(IVaultV2(parentVault).balanceOf(taker) > 0, TakerHasNoShares());
+   431	            require(market.loanToken == asset, LoanAssetMismatch());
+   432	            bytes32 marketId = IdLib.toId(market);
+   433	            require(!liquidationLocked(marketId), SellInProgress());
+   434	            MarketData storage _marketData = marketData[marketId];
+   435	            require(!_marketData.forceRemoved, ForceRemoved());
+   436	            Offer memory offer = Offer({
+   437	                market: market,
+   438	                buy: false,
+   439	                maker: address(this),
+   440	                start: 0,
+   441	                expiry: type(uint256).max,
+   442	                tick: 0,
+   443	                group: bytes32(0),
+   444	                callback: address(0),
+   445	                callbackData: hex"",
+   446	                receiverIfMakerIsSeller: address(this),
+   447	                ratifier: address(this),
+   448	                reduceOnly: true,
+   449	                maxUnits: 0,
+   450	                maxAssets: type(uint128).max,
+   451	                continuousFeeCap: type(uint256).max
+   452	            });
+   453	            uint256 settlementFeeAssets = assets.mulDivUp(
+   454	                IMidnight(midnight).settlementFee(marketId, market.maturity.zeroFloorSub(block.timestamp)), WAD
+   455	            );
+   456	            SafeERC20Lib.safeTransferFrom(asset, sender, address(this), assets + settlementFeeAssets);
+   457	            if (
+   458	                market.enterGate != address(0) && enterGateFactory != address(0)
+   459	                    && IEnterGateFactory(enterGateFactory).isCreated(market.enterGate)
+   460	            ) {
+   461	                // forge-lint: disable-next-item(reentrancy-no-eth) admit must not reenter.
+   462	                IIKRCompatibleEnterGate(market.enterGate).admit(taker, factory);
+   463	                admitting = true;
+   464	            }
+   465	            inForceDeallocate = true;
+   466	            // Skip onSell since we are already in a deallocate call.
+   467	            // Use onBuy to unadmit the buyer before Midnight transfers the loan token.
+   468	            // forge-lint: disable-next-item(reentrancy-no-eth) onBuy only clears transient state during forceDeallocate.
+   469	            IMidnight(midnight).take(offer, hex"", assets, taker, address(0), address(this), hex"");
+   470	
+   471	            uint128 newNetCredit = currentNetCredit(marketId);
+   472	            uint256 oldNetCredit = _marketData.netCredit;
+   473	            _marketData.netCredit = newNetCredit;
+   474	            if (newNetCredit == 0 && oldNetCredit > 0) removeMarket(marketId);
+   475	            emit ForceDeallocate(marketId, assets, newNetCredit);
+   476	            // forge-lint: disable-next-item(unsafe-typecast) both net credit values fit in uint128.
+   477	            return (ids(market), int256(uint256(newNetCredit)) - int256(oldNetCredit));
+   478	        } else if (sender != address(this)) {
+   479	            return withdrawToVault(abi.decode(data, (Market)), assets);
+   480	        } else {
+   481	            returnExactBytes(data);
+   482	        }
+   483	    }
+   484	
+   485	    /* MIDNIGHT CALLBACKS */
+   486	
+   487	    /// @dev Returns the result of the sub-ratifier selected in ratifierData, except while the adapter takes its own offer through forceDeallocate.
+   488	    function isRatified(Offer memory offer, bytes calldata ratifierData, address taker)
+   489	        external
+   490	        view
+   491	        returns (bytes32)
+   492	    {
+   493	        if (inForceDeallocate) return CALLBACK_SUCCESS;
+   494	        require(!liquidationLocked(IdLib.toId(offer.market)), SellInProgress());
+   495	        // Gates, RCF threshold, collaterals and durations will be checked in onBuy.
+   496	        require(offer.market.midnight == midnight, NotMidnight());
+   497	        require(offer.market.loanToken == asset, LoanAssetMismatch());
+   498	        require(offer.maker == address(this), IncorrectMaker());
+   499	        require(offer.callback == address(this), IncorrectCallbackAddress());
+   500	        // For buy offers, Midnight enforces receiverIfMakerIsSeller == address(0).
+   501	        require(offer.buy || offer.receiverIfMakerIsSeller == address(this), IncorrectReceiver());
+   502	
+   503	        (address subRatifier, bytes memory subRatifierData) = abi.decode(ratifierData, (address, bytes));
+   504	        require(isSubRatifier[subRatifier], SubRatifierFailed());
+   505	        return IRatifier(subRatifier).isRatified(offer, subRatifierData, taker);
+   506	    }
+   507	
+   508	    /// @dev Between recording the purchase and vault.allocate's transfer, realAssets() includes the purchase but the vault has not paid yet.
+   509	    /// @dev Can revert on extremely high rates.
+   510	    function onBuy(
+   511	        bytes32 id,
+   512	        Market memory market,
+   513	        uint256 buyerAssets,
+   514	        uint256 units,
+   515	        uint256 pendingFeeIncrease,
+   516	        address buyer,
+   517	        bytes calldata data
+   518	    ) external returns (bytes32) {
+   519	        require(msg.sender == midnight, NotMidnight());
+   520	        if (inForceDeallocate) {
+   521	            // Clear the ratifier bypass and the admission before Midnight transfers the loan token.
+   522	            inForceDeallocate = false;
+   523	            if (admitting) {
+   524	                admitting = false;
+   525	                IIKRCompatibleEnterGate(market.enterGate).unadmit();
+   526	            }
+   527	        } else {
+   528	            require(buyer == address(this), NotSelf());
+   529	            require(block.timestamp < market.maturity, BuyPostMaturity());
+   530	            uint256 ttm = market.maturity - block.timestamp;
+   531	            require(ttm <= maxTtm, BuyTtmTooHigh());
+   532	            MarketData storage _marketData = marketData[id];
+   533	            require(!_marketData.forceRemoved, ForceRemoved());
+   534	            require(!_marketData.forceSellable, UnauthorizedBuy());
+   535	            uint256 boughtNetCredit = units - pendingFeeIncrease;
+   536	            require(boughtNetCredit >= buyerAssets, BuyAtLoss());
+   537	            require((boughtNetCredit - buyerAssets) * WAD >= minNetBuyRate * ttm * buyerAssets, NetBuyRateTooLow());
+   538	
+   539	            uint128 newNetCredit = currentNetCredit(id);
+   540	            uint256 oldNetCredit = _marketData.netCredit;
+   541	            uint64 oldNetRate = _marketData.netRate;
+   542	            _marketData.netCredit = newNetCredit;
+   543	            if (newNetCredit > 0) {
+   544	                uint256 amortizedValue =
+   545	                    (newNetCredit - boughtNetCredit).mulDivDown(WAD, WAD + oldNetRate * ttm) + buyerAssets;
+   546	                // Can revert if pre-buy amortized credit and buyerAssets are both 0.
+   547	                _marketData.netRate = (newNetCredit - amortizedValue).mulDivDown(WAD, amortizedValue * ttm).toUint64();
+   548	                if (oldNetCredit == 0) {
+   549	                    require(marketIds.length < MAX_MARKETS, TooManyMarkets());
+   550	                    _marketData.maturity = market.maturity.toUint40();
+   551	                    // forge-lint: disable-next-item(unsafe-typecast) marketIds.length < MAX_MARKETS.
+   552	                    _marketData.index = uint8(marketIds.length);
+   553	                    marketIds.push(id);
+   554	                }
+   555	            } else if (oldNetCredit > 0) {
+   556	                removeMarket(id);
+   557	            }
+   558	
+   559	            emit Buy(id, buyerAssets, boughtNetCredit, _marketData.netCredit, _marketData.netRate);
+   560	
+   561	            (inProgressBuyMarketId, inProgressBuyNetCredit, inProgressBuyNetRate) =
+   562	            (id, newNetCredit - boughtNetCredit, oldNetRate);
+   563	
+   564	            if (newNetCredit > 0 && oldNetCredit == 0) {
+   565	                require(
+   566	                    market.enterGate == address(0) || enterGateFactory == address(0)
+   567	                        || (IEnterGateFactory(enterGateFactory).isCreated(market.enterGate)
+   568	                            && IIKRCompatibleEnterGate(market.enterGate).admitEnabled()
+   569	                            && IIKRCompatibleEnterGate(market.enterGate).admitterFactory(factory)),
+   570	                    IncorrectEnterGate()
+   571	                );
+   572	            }
+   573	
+   574	            // forge-lint: disable-next-item(reentrancy-no-eth) accrueInterest only calls view functions of adapters.
+   575	            IVaultV2(parentVault).accrueInterest();
+   576	            (inProgressBuyMarketId, inProgressBuyNetCredit, inProgressBuyNetRate) = (bytes32(0), 0, 0);
+   577	
+   578	            (address fundingAdapter, bytes memory fundingData) = abi.decode(data, (address, bytes));
+   579	            if (fundingAdapter == address(this)) {
+   580	                (bytes32[] memory _ids, int256 change) = withdrawToVault(abi.decode(fundingData, (Market)), buyerAssets);
+   581	                IVaultV2(parentVault).deallocate(address(this), abi.encode(_ids, change), buyerAssets);
+   582	            } else if (fundingAdapter != address(0)) {
+   583	                IVaultV2(parentVault).deallocate(fundingAdapter, fundingData, buyerAssets);
+   584	            }
+   585	
+   586	            // Only durations up to the bought market's time to maturity can have their allocation increased.
+   587	            uint256 affectedDurationCount;
+   588	            while (affectedDurationCount < durationsLength && packedDurations.get(affectedDurationCount) <= ttm) {
+   589	                affectedDurationCount++;
+   590	            }
+   591	            uint256[] memory allocations = durationAllocations(affectedDurationCount);
+   592	            uint256 totalAssets = IVaultV2(parentVault).firstTotalAssets();
+   593	            for (uint256 i; i < affectedDurationCount; i++) {
+   594	                bytes32 durationId = keccak256(abi.encode("this/duration", address(this), packedDurations.get(i)));
+   595	                uint256 absoluteCap = IVaultV2(parentVault).absoluteCap(durationId);
+   596	                require(absoluteCap > 0, DurationZeroAbsoluteCap());
+   597	                require(allocations[i] <= absoluteCap, DurationAbsoluteCapExceeded());
+   598	                uint256 relativeCap = IVaultV2(parentVault).relativeCap(durationId);
+   599	                require(
+   600	                    relativeCap == WAD || allocations[i] <= totalAssets.mulDivDown(relativeCap, WAD),
+   601	                    DurationRelativeCapExceeded()
+   602	                );
+   603	            }
+   604	
+   605	            // forge-lint: disable-next-item(unsafe-typecast) both net credit values fit in uint128.
+   606	            IVaultV2(parentVault)
+   607	                .allocate(
+   608	                    address(this),
+   609	                    abi.encode(ids(market), int256(uint256(newNetCredit)) - int256(oldNetCredit)),
+   610	                    buyerAssets
+   611	                );
+   612	        }
+   613	        SafeERC20Lib.forceApproveMax(asset, midnight);
+   614	        return CALLBACK_SUCCESS;
+   615	    }
+   616	
+   617	    function onSell(
+   618	        bytes32 id,
+   619	        Market memory market,
+   620	        uint256 sellerAssets,
+   621	        uint256 units,
+   622	        uint256 pendingFeeDecrease,
+   623	        address seller,
+   624	        address,
+   625	        bytes calldata data
+   626	    ) external returns (bytes32) {
+   627	        require(msg.sender == midnight, NotMidnight());
+   628	        require(seller == address(this), NotSelf());
+   629	        require(data.length == 0, NonEmptyCallbackData());
+   630	        MarketData storage _marketData = marketData[id];
+   631	        require(!_marketData.forceRemoved, ForceRemoved());
+   632	
+   633	        uint128 newNetCredit = currentNetCredit(id);
+   634	        uint256 soldNetCredit = units - pendingFeeDecrease;
+   635	        uint256 oldNetCredit = _marketData.netCredit;
+   636	        _marketData.netCredit = newNetCredit;
+   637	        uint256 shortfall;
+   638	        if (_marketData.forceSellable) {
+   639	            require(sellerAssets >= soldNetCredit.mulDivUp(_marketData.minForceSellPrice, WAD), ForceSellPriceTooLow());
+   640	        } else {
+   641	            uint256 ttm = market.maturity.zeroFloorSub(block.timestamp);
+   642	            require(sellerAssets >= soldNetCredit.mulDivUp(WAD, WAD + maxNetSellRate * ttm), NetSellRateTooHigh());
+   643	            uint256 soldAmortizedValue = (newNetCredit + soldNetCredit).mulDivDown(WAD, WAD + _marketData.netRate * ttm)
+   644	                - uint256(newNetCredit).mulDivDown(WAD, WAD + _marketData.netRate * ttm);
+   645	            shortfall = soldAmortizedValue.zeroFloorSub(sellerAssets);
+   646	            if (shortfall > 0) {
+   647	                require(shortfall <= shortfallAllowance, ShortfallAllowanceExceeded());
+   648	                shortfallAllowance -= shortfall.toUint128();
+   649	                uint256 length = marketIds.length;
+   650	                uint256[] memory netCredits = new uint256[](length);
+   651	                uint256[] memory amortizedValues = new uint256[](length);
+   652	                uint256 totalInterest;
+   653	                for (uint256 i; i < length; i++) {
+   654	                    bytes32 otherMarketId = marketIdAt(i);
+   655	                    MarketData storage otherMarketData = marketData[otherMarketId];
+   656	                    require(otherMarketId == id || !liquidationLocked(otherMarketId), OtherSellInProgress());
+   657	                    uint256 netCredit = IMidnight(midnight).lossFactor(otherMarketId) == 0
+   658	                        ? otherMarketData.netCredit
+   659	                        : currentNetCredit(otherMarketId);
+   660	                    uint256 amortizedValue = netCredit.mulDivDown(
+   661	                        WAD, WAD + otherMarketData.netRate * otherMarketData.maturity.zeroFloorSub(block.timestamp)
+   662	                    );
+   663	                    netCredits[i] = netCredit;
+   664	                    amortizedValues[i] = amortizedValue;
+   665	                    totalInterest += netCredit - amortizedValue;
+   666	                }
+   667	                require(shortfall <= totalInterest, ShortfallTooHigh());
+   668	                uint256 realizedShortfall;
+   669	                for (uint256 i; i < length; i++) {
+   670	                    uint256 netCredit = netCredits[i];
+   671	                    uint256 amortizedValue = amortizedValues[i];
+   672	                    if (netCredit == amortizedValue) continue;
+   673	                    uint256 targetAmortizedValue =
+   674	                        amortizedValue + shortfall.mulDivUp(netCredit - amortizedValue, totalInterest);
+   675	                    bytes32 otherMarketId = marketIdAt(i);
+   676	                    MarketData storage otherMarketData = marketData[otherMarketId];
+   677	                    uint256 otherTtm = otherMarketData.maturity.zeroFloorSub(block.timestamp);
+   678	                    uint64 newRate =
+   679	                        (netCredit - targetAmortizedValue).mulDivDown(WAD, targetAmortizedValue * otherTtm).toUint64();
+   680	                    otherMarketData.netRate = newRate;
+   681	                    emit ReduceRate(otherMarketId, newRate);
+   682	                    realizedShortfall += netCredit.mulDivDown(WAD, WAD + newRate * otherTtm) - amortizedValue;
+   683	                    // Stop once the shortfall is realized, leaving the rates of the remaining markets unchanged.
+   684	                    // The market where the loop stops still takes its full proportional share, so it can absorb more than the remaining shortfall.
+   685	                    if (realizedShortfall >= shortfall) break;
+   686	                }
+   687	            }
+   688	        }
+   689	
+   690	        if (newNetCredit == 0 && oldNetCredit > 0) removeMarket(id);
+   691	        emit Sell(id, sellerAssets, soldNetCredit, newNetCredit, shortfall, shortfallAllowance);
+   692	        // forge-lint: disable-next-item(unsafe-typecast) both net credit values fit in uint128.
+   693	        IVaultV2(parentVault)
+   694	            .deallocate(
+   695	                address(this),
+   696	                abi.encode(ids(market), int256(uint256(newNetCredit)) - int256(oldNetCredit)),
+   697	                sellerAssets
+   698	            );
+   699	        return CALLBACK_SUCCESS;
+   700	    }
+   701	
+   702	    /* INTERNAL FUNCTIONS */
+   703	
+   704	    function isCurator(address account) internal view returns (bool) {
+   705	        return account == IVaultV2(parentVault).curator();
+   706	    }
+   707	
+   708	    function isSentinel(address account) internal view returns (bool) {
+   709	        return IVaultV2(parentVault).isSentinel(account);
+   710	    }
+   711	
+   712	    function isAllocator(address account) internal view returns (bool) {
+   713	        return IVaultV2(parentVault).isAllocator(account);
+   714	    }
+   715	
+   716	    /// @dev Withdraws `withdrawnAssets` of matured or repaid credit from `market` to this adapter, updates stored market state, and returns the market's ids and net credit change for the vault to pull `withdrawnAssets`.
+   717	    /// @dev Can be called with `withdrawnAssets == 0` to synchronize `marketData` after a loss.
+   718	    function withdrawToVault(Market memory market, uint256 withdrawnAssets)
+   719	        internal
+   720	        returns (bytes32[] memory, int256)
+   721	    {
+   722	        require(market.loanToken == asset, LoanAssetMismatch());
+   723	        bytes32 marketId = IdLib.toId(market);
+   724	        require(!liquidationLocked(marketId), SellInProgress());
+   725	        MarketData storage _marketData = marketData[marketId];
+   726	        require(!_marketData.forceRemoved, ForceRemoved());
+   727	
+   728	        // forge-lint: disable-next-item(reentrancy-no-eth) withdraw does not reenter.
+   729	        IMidnight(midnight).withdraw(market, withdrawnAssets, address(this), address(this));
+   730	
+   731	        uint128 newNetCredit = currentNetCredit(marketId);
+   732	        uint256 oldNetCredit = _marketData.netCredit;
+   733	        _marketData.netCredit = newNetCredit;
+   734	        if (newNetCredit == 0 && oldNetCredit > 0) removeMarket(marketId);
+   735	        emit WithdrawToVault(marketId, withdrawnAssets, newNetCredit);
+   736	        // forge-lint: disable-next-item(unsafe-typecast) both net credit values fit in uint128.
+   737	        return (ids(market), int256(uint256(newNetCredit)) - int256(oldNetCredit));
+   738	    }
+   739	
+   740	    /// @dev Ends the external call, returning data without ABI encoding.
+   741	    function returnExactBytes(bytes memory data) internal pure {
+   742	        assembly ("memory-safe") {
+   743	            return(add(data, 32), mload(data))
+   744	        }
+   745	    }
+   746	
+   747	    /// @dev Returns the adapter's net credit position in marketId.
+   748	    /// @dev It does not change with time, so any market struct with maturity 0 will work.
+   749	    function currentNetCredit(bytes32 marketId) internal view returns (uint128) {
+   750	        Market memory dummyMarket;
+   751	        (uint128 credit, uint128 pendingFee,) =
+   752	            IMidnight(midnight).updatePositionView(dummyMarket, marketId, address(this));
+   753	        return credit - pendingFee;
+   754	    }
+   755	
+   756	    /// @dev Returns whether the adapter is the seller of a take in progress in marketId.
+   757	    function liquidationLocked(bytes32 marketId) internal view returns (bool) {
+   758	        return IMidnight(midnight).liquidationLocked(marketId, address(this));
+   759	    }
+   760	
+   761	    /// @dev Returns marketIds[i] without the bounds check. Assumes i < marketIds.length.
+   762	    function marketIdAt(uint256 i) internal view returns (bytes32 marketId) {
+   763	        assembly ("memory-safe") {
+   764	            mstore(0, marketIds.slot)
+   765	            marketId := sload(add(keccak256(0, 32), i))
+   766	        }
+   767	    }
+   768	
+   769	    function removeMarket(bytes32 marketId) internal {
+   770	        MarketData storage _marketData = marketData[marketId];
+   771	        bytes32 lastMarketId = marketIds[marketIds.length - 1];
+   772	        marketIds[_marketData.index] = lastMarketId;
+   773	        marketData[lastMarketId].index = _marketData.index;
+   774	        marketIds.pop();
+   775	        _marketData.netRate = 0;
+   776	        _marketData.maturity = 0;
+   777	        _marketData.index = 0;
+   778	    }
+   779	
+   780	    /* VIEWS */
+   781	
+   782	    /// @dev Returns the number of markets with a non-zero stored net credit.
+   783	    function marketIdsLength() external view returns (uint256) {
+   784	        return marketIds.length;
+   785	    }
+   786	
+   787	    /// @dev Returns the ids that the vault caps for the market: the adapter, the family (collateral params, RCF threshold, liquidator gate and enter gate), and each collateral token.
+   788	    /// @dev The ids ignore maturity, so markets differing only by maturity share caps.
+   789	    /// @dev Regardless of id caps, adapters that use IKRCompatibleEnterGateFactory as enterGateFactory will only enter ungated markets or markets with gates that allow in-kind redemptions.
+   790	    function ids(Market memory market) public view returns (bytes32[] memory) {
+   791	        bytes32[] memory idsArray = new bytes32[](2 + market.collateralParams.length);
+   792	
+   793	        uint256 j;
+   794	        idsArray[j++] = adapterId;
+   795	        idsArray[j++] = keccak256(
+   796	            abi.encode(
+   797	                "collateralParams/rcfThreshold/liquidatorGate/enterGate",
+   798	                market.collateralParams,
+   799	                market.rcfThreshold,
+   800	                market.liquidatorGate,
+   801	                market.enterGate
+   802	            )
+   803	        );
+   804	        for (uint256 i = 0; i < market.collateralParams.length; i++) {
+   805	            idsArray[j++] = keccak256(abi.encode("collateralToken", market.collateralParams[i].token));
+   806	        }
+   807	
+   808	        return idsArray;
+   809	    }
+   810	
+   811	    /// @dev Returns the durations that can be capped.
+   812	    function durations() external view returns (uint256[] memory) {
+   813	        return packedDurations.unpack(durationsLength);
+   814	    }
+   815	
+   816	    /// @dev Returns, for the first length durations, the stored net credit of markets with at least that duration left to maturity.
+   817	    function durationAllocations(uint256 length) public view returns (uint256[] memory) {
+   818	        require(length <= durationsLength, InvalidLength());
+   819	        uint256[] memory allocations = new uint256[](length);
+   820	        if (length == 0) return allocations;
+   821	        for (uint256 i; i < marketIds.length; i++) {
+   822	            MarketData storage _marketData = marketData[marketIds[i]];
+   823	            uint256 ttm = _marketData.maturity.zeroFloorSub(block.timestamp);
+   824	            uint256 bucket;
+   825	            for (; bucket < length; bucket++) {
+   826	                if (packedDurations.get(bucket) > ttm) break;
+   827	            }
+   828	            if (bucket > 0) allocations[bucket - 1] += _marketData.netCredit;
+   829	        }
+   830	        for (uint256 j = length - 1; j > 0; j--) {
+   831	            allocations[j - 1] += allocations[j];
+   832	        }
+   833	        return allocations;
+   834	    }
+   835	
+   836	    /// @dev Returns the sum over markets of the net credit discounted at the market's rate until maturity.
+   837	    function realAssets() external view returns (uint256) {
+   838	        uint256 assets;
+   839	        for (uint256 i = 0; i < marketIds.length; i++) {
+   840	            bytes32 marketId = marketIdAt(i);
+   841	            MarketData storage _marketData = marketData[marketId];
+   842	            uint128 storedNetCredit = _marketData.netCredit;
+   843	            uint64 netRate;
+   844	            uint40 maturity = _marketData.maturity;
+   845	            uint256 netCredit;
+   846	            if (marketId == inProgressBuyMarketId) {
+   847	                (netCredit, netRate) = (inProgressBuyNetCredit, inProgressBuyNetRate);
+   848	            } else if (IMidnight(midnight).lossFactor(marketId) == 0) {
+   849	                netCredit = storedNetCredit;
+   850	                netRate = _marketData.netRate;
+   851	            } else {
+   852	                require(!liquidationLocked(marketId), OtherSellInProgress());
+   853	                netCredit = currentNetCredit(marketId);
+   854	                netRate = _marketData.netRate;
+   855	            }
+   856	            // Cannot overflow: numerator (uint128 * WAD) and denominator (WAD + uint64 * uint40) are << 2^256.
+   857	            // Each iteration adds at most netCredit (uint128) and there are at most MAX_MARKETS additions, so assets does not overflow either.
+   858	            unchecked {
+   859	                assets += netCredit * WAD / (WAD + netRate * maturity.zeroFloorSub(block.timestamp));
+   860	            }
+   861	        }
+   862	        return assets;
+   863	    }
+   864	}
+
+================================================================================
+FILE: src/adapters/midnight/MidnightAdapterFactory.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity 0.8.37;
+     4	
+     5	import {MidnightAdapter} from "./MidnightAdapter.sol";
+     6	import {IMidnightAdapterFactory} from "./interfaces/IMidnightAdapterFactory.sol";
+     7	
+     8	contract MidnightAdapterFactory is IMidnightAdapterFactory {
+     9	    /* IMMUTABLES */
+    10	
+    11	    address public immutable midnight;
+    12	
+    13	    /* STORAGE */
+    14	
+    15	    mapping(address account => bool) public isCreated;
+    16	
+    17	    /* CONSTRUCTOR */
+    18	
+    19	    constructor(address _midnight) {
+    20	        midnight = _midnight;
+    21	        emit CreateMidnightAdapterFactory(_midnight);
+    22	    }
+    23	
+    24	    /* FUNCTIONS */
+    25	
+    26	    /// @dev The array of capped durations must be of size <= 8, and strictly increasing. Durations must be > 0 and fit on 32 bits.
+    27	    /// @dev See the ENTER GATE section in MidnightAdapter for more details on enterGateFactory.
+    28	    /// @dev The salt is derived from msg.sender to prevent front-running issues. Bundles (shared msg.sender) must derive preSalt from the initiator too.
+    29	    function createMidnightAdapter(
+    30	        address parentVault,
+    31	        uint256[] calldata durations,
+    32	        address enterGateFactory,
+    33	        bytes32 preSalt
+    34	    ) external returns (address) {
+    35	        bytes32 salt = keccak256(abi.encode(preSalt, msg.sender));
+    36	        address _midnightAdapter =
+    37	            address(new MidnightAdapter{salt: salt}(parentVault, midnight, durations, enterGateFactory));
+    38	        isCreated[_midnightAdapter] = true;
+    39	        emit CreateMidnightAdapter(msg.sender, parentVault, durations, preSalt, _midnightAdapter, enterGateFactory);
+    40	        return _midnightAdapter;
+    41	    }
+    42	}
+
+================================================================================
+FILE: src/adapters/midnight/README.md
+================================================================================
+     1	# Midnight adapter
+     2	
+     3	[MidnightAdapter](./MidnightAdapter.sol) lets a [Vault V2](../../../README.md) allocate assets into [Midnight](https://github.com/morpho-org/midnight) fixed-rate, fixed-maturity markets.
+     4	It buys, sells and holds credit on behalf of the vault, and withdraws repaid assets back to the vault.
+     5	The adapter uses the roles of its parent vault (curator, allocators, and sentinels).
+     6	[MidnightAdapterFactory](./MidnightAdapterFactory.sol) deploys instances of `MidnightAdapter`.
+     7	All contracts are immutable.
+     8	
+     9	## Non-custodiality and depositor guarantees
+    10	
+    11	A vault depositor can [redeem in-kind](#in-kind-redemptions) even when a market has no withdrawable liquidity and no other buyers for the credit.
+    12	With a compatible [`enterGateFactory`](#enter-gates) configured, market enter gates cannot block these redemptions.
+    13	
+    14	### In-kind redemptions
+    15	
+    16	The vault shareholder uses `forceDeallocate` on the vault to obtain credit from the adapter.
+    17	The payment is the credit amount before pending fees plus the Midnight settlement fee.
+    18	In-kind redemptions therefore happen at a price of one asset per unit of credit, plus fees, whatever the time to maturity.
+    19	The vault also charges its `forceDeallocate` penalty.
+    20	The shareholder can then withdraw from the vault to complete the in-kind redemption.
+    21	
+    22	### Enter gates
+    23	
+    24	The adapter can be configured with an `enterGateFactory`, such as [IKRCompatibleEnterGateFactory](./gates/IKRCompatibleEnterGateFactory.sol).
+    25	When `enterGateFactory` is set, the adapter can only enter markets that allow in-kind redemptions (i.e. without gate or with an enter gate deployed by `enterGateFactory` that ensures IKR can be done).
+    26	If `admitEnabled` (fixed at deployment) is set to true and the adapter factory is in the gate's `admitterFactory` mapping, the adapter can then temporarily allow the shareholder to receive credit during `forceDeallocate`, even if the sub-gate would reject them, effectively ensuring that IKR can be done.
+    27	With `admitEnabled = false`, adapters with `enterGateFactory` set cannot enter markets that use this gate.
+    28	`IKRCompatibleEnterGate` uses an arbitrary separate contract, called the sub-gate, to check who can normally receive credit.
+    29	Registered adapter factories are trusted to always return true to `isCreated` on adapters they deployed, and their adapters must behave correctly. Otherwise, in-kind redemptions can be blocked even when the gate's `admitEnabled` is set to true.
+    30	
+    31	### Timelocked settings
+    32	
+    33	The adapter has its own [timelock system](../../../README.md#timelocks), with the same flow as the vault.
+    34	Decreasing `minNetBuyRate`, increasing `maxNetSellRate`, `shortfallAllowance` or `maxTtm`, enabling `forceSellable`, force-removing a market, setting `skimRecipient`, changing a timelock duration and abdicating a timelocked function are timelocked.
+    35	Increasing [caps](#caps) or [duration caps](#duration-caps) goes through the vault's timelocks.
+    36	These delays ensure that depositors can always withdraw their assets before any critical configuration change takes effect.
+    37	
+    38	### Caps
+    39	
+    40	The vault caps the stored net credit of the adapter, not its amortized net credit.
+    41	The granularity of the caps is the following:
+    42	
+    43	- Adapter-wide
+    44	- Market "family": collateral parameters, RCF threshold, liquidator gate, and enter gate, regardless of maturity
+    45	- Each collateral token
+    46	
+    47	### Duration caps
+    48	
+    49	Up to 8 durations, fixed at deployment, let the curator limit duration risk.
+    50	A cap for duration `d` limits total net credit in markets that mature in `d` or more.
+    51	The adapter also enforces `maxTtm`, the maximum time to maturity for buys across all markets.
+    52	
+    53	## Other features
+    54	
+    55	### Trading
+    56	
+    57	The adapter trades as a taker when a vault allocator calls `take`, or as a maker through offers approved by [sub-ratifiers](#sub-ratifiers).
+    58	
+    59	The adapter must have the allocator role on the vault to buy credit.
+    60	It must have the allocator or sentinel role to sell or force-remove a market with stored net credit.
+    61	[`forceDeallocate`](#in-kind-redemptions) does not require the adapter to have these roles.
+    62	
+    63	The adapter cannot be used as liquidity adapter.
+    64	
+    65	### Valuation
+    66	
+    67	Net credit is the credit due at maturity after pending Midnight fees.
+    68	An active market is a market where the adapter stores non-zero net credit.
+    69	The adapter tracks at most 250 active markets.
+    70	
+    71	`realAssets` returns the total amortized net credit across active markets.
+    72	For each market, the adapter amortizes net credit using `netRate`, a simple interest rate, over the time left before maturity (`ttm`):
+    73	
+    74	```
+    75	assets = floor(netCredit / (1 + netRate * ttm))
+    76	```
+    77	
+    78	Unearned interest is the difference between net credit and amortized net credit.
+    79	
+    80	On buys, the adapter adjusts `netRate` based on the net credit bought and the assets paid.
+    81	On sales, the amortized value sold is the difference between the market's amortized values before and after the sale, at the same rate.
+    82	If proceeds are above that value, the adapter realizes any gain immediately.
+    83	Otherwise, the difference with the proceeds is a shortfall.
+    84	
+    85	Unless the sold market is [force-sellable](#force-sellable-markets), the adapter absorbs the shortfall using proportional shares of unearned interest from active markets.
+    86	The adapter lowers `netRate` until the shortfall is covered, instead of realizing an immediate loss.
+    87	The sale reverts if the shortfall exceeds total unearned interest or the curator-set `shortfallAllowance`.
+    88	If the sold market is force-sellable, the adapter realizes the shortfall immediately, without reducing `netRate` or consuming `shortfallAllowance`.
+    89	
+    90	Bad debt reduces `realAssets` immediately without changing the `netRate` of the affected market.
+    91	
+    92	### Funding
+    93	
+    94	Buys can use the idle assets of the vault, assets deallocated from another adapter, or withdrawable liquidity from the markets of the adapter.
+    95	On buys, the callback data of the trade selects the funding source, and allocators control it (as part of the take function arguments, or of the offer callback data).
+    96	Allocators and sentinels can withdraw assets from a Midnight market of the adapter.
+    97	
+    98	### Sub-ratifiers
+    99	
+   100	Vault allocators choose which sub-ratifiers can approve offers made by the adapter.
+   101	
+   102	Two sub-ratifiers are available:
+   103	
+   104	- [MidnightAdapterPriceRatifierV1](./ratifiers/MidnightAdapterPriceRatifierV1.sol): For offers at fixed prices.
+   105	- [MidnightAdapterRateRatifierV1](./ratifiers/MidnightAdapterRateRatifierV1.sol): For buy offers with a minimum rate and sell offers with a maximum rate.
+   106	
+   107	In both contracts, vault allocators can approve offers and cancel offers.
+   108	Vault sentinels can only cancel offers.
+   109	
+   110	### Operational constraints
+   111	
+   112	These constraints are intended for operational quality of life, not to provide guarantees to depositors.
+   113	The curator can constrain allocator trades through these settings:
+   114	
+   115	- **`minNetBuyRate`**: Minimum simple net interest rate on each buy.
+   116	- **`maxNetSellRate`**: Maximum simple net interest rate on sales, except in [force-sellable markets](#force-sellable-markets).
+   117	- **`shortfallAllowance`**: Total shortfall allowed from sales, in asset units. It is consumed at every sale below amortized value, unless the market is [force-sellable](#force-sellable-markets).
+   118	- **`minForceSellPrice`**: Minimum assets received per unit of sold net credit, set per market and used only for [force-sellable markets](#force-sellable-markets).
+   119	
+   120	Only `minForceSellPrice` is set per market.
+   121	The other three settings are set for the whole adapter.
+   122	
+   123	`decreaseMinNetBuyRate`, `increaseMaxNetSellRate` and `increaseShortfallAllowance` are timelocked. Their opposite-direction functions are curator-only and immediate. `setMinForceSellPrice` is curator-only and immediate in either direction.
+   124	These timelocks are not hard guarantees on depositors' future interest, and the adapter does not need them to be noncustodial.
+   125	
+   126	### Force-sellable markets
+   127	
+   128	The curator can mark a market as `forceSellable` through a timelock.
+   129	This disables buys and permits sales that realize losses immediately, without reducing `netRate` to absorb them.
+   130	These sales use the curator-set `minForceSellPrice` instead of `maxNetSellRate` and `shortfallAllowance`.
+   131	This permits sales for fewer assets than the sold net credit after maturity.
+   132	
+   133	### Force-removed markets
+   134	
+   135	The curator can permanently remove a market from the adapter through the timelocked `forceRemove` function.
+   136	This removes its amortized net credit from `realAssets` and its stored net credit from cap allocations.
+   137	The credit balance of the adapter on Midnight does not change.
+   138	Buys, sales, withdrawals, and in-kind redemptions in that market then revert.
+   139	
+   140	### Skim
+   141	
+   142	The `skimRecipient` can call `skim` to collect any token held by the adapter, including rewards.
+   143	
+   144	### Roles
+   145	
+   146	The adapter reads roles directly from its `parentVault`:
+   147	
+   148	- **Curator**: Configures `maxTtm`, operational constraints (with timelocks when relaxing them), force-sellable markets, `skimRecipient`, and timelocks. Can submit market removals and revoke pending changes.
+   149	- **Allocators**: Trade, withdraw repaid assets, manage sub-ratifiers, approve offers, and cancel offer approvals.
+   150	- **Sentinels**: Withdraw repaid assets, revoke pending changes, decrease `maxTtm`, and unset `forceSellable`. Can disable sub-ratifiers and cancel offer approvals.
+   151	
+   152	## Midnight Enter Gates and Subgates
+   153	
+   154	These contracts control increases in credit or debt in Midnight markets, not transfers of vault shares or assets.
+   155	Midnight calls the gate at `Market.enterGate`. That gate can call a subgate to check permissions.
+   156	
+   157	### `IKRCompatibleEnterGate`
+   158	
+   159	This is a Midnight enter gate, not a Vault V2 gate.
+   160	One gate can be the enterGate of multiple markets.
+   161	For ordinary permission checks, the gate calls its `subGate` with the account.
+   162	During `forceDeallocate`, a Midnight adapter from a registered factory can temporarily admit a shareholder of its parent vault to receive credit without subgate approval.
+   163	The adapter sells through its own offer and is the buyer callback of that sale: it clears the admission in that callback, before Midnight transfers the loan token, so neither the buyer nor the token can reuse it.
+   164	`IKRCompatibleEnterGateFactory` deploys `IKRCompatibleEnterGate` contracts.
+   165	
+   166	### `WhitelistEnterSubGate`
+   167	
+   168	A subgate that restricts which accounts can increase their credit or debt in the markets of the gates that use it.
+   169	`IKRCompatibleEnterGate` calls this subgate with an account.
+   170	It cannot be used directly as a Midnight or Vault V2 gate.
+   171	
+   172	Each side (credit, debt) has one whitelist for all markets: only whitelisted accounts can enter on that side.
+   173	Each side has its own role setter, who grants or revokes the whitelister role on that side.
+   174	Whitelisters edit the lists directly with `setIsWhitelisted` or allow to edit the list by EIP-712 signatures used by `setIsWhitelistedWithSig`.
+   175	`setIsWhitelistedWithSig` accepts a stale nonce when the account is already set to the signed value. The signature must still be unexpired and from a current whitelister.
+   176	A side can be made open at deployment, letting any account enter on that side (forever).
+   177	`WhitelistEnterSubGateFactory` deploys `WhitelistEnterSubGate` contracts.
+
+================================================================================
+FILE: src/adapters/midnight/gates/IKRCompatibleEnterGate.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.37;
+     4	
+     5	import {IEnterSubGate} from "./interfaces/IEnterSubGate.sol";
+     6	import {IMidnightAdapterFactory} from "../interfaces/IMidnightAdapterFactory.sol";
+     7	import {IIKRCompatibleEnterGate} from "./interfaces/IIKRCompatibleEnterGate.sol";
+     8	
+     9	/// @dev Uses a subgate and lets vault users be temporarily "admitted" to increase their credit through forceDeallocate.
+    10	/// @dev Any market, on any Midnight, can use this gate as its enterGate. The subgate's permissions apply to all of them.
+    11	/// @dev roleSetter permanently registers adapter factories; their debt-free adapters admit a vault shareholder only during their own sale and clear admission in the buyer callback before token transfers.
+    12	/// @dev Registered adapter factories are trusted to always return true to isCreated on adapters they deployed, and their adapters must behave correctly. Otherwise, in-kind redemptions can be blocked even when admitEnabled is set to true.
+    13	contract IKRCompatibleEnterGate is IIKRCompatibleEnterGate {
+    14	    address public immutable subGate;
+    15	    /// @dev Immutable to preserve registered vaults' IKR guarantee. When false, markets using this gate won't be usable in vaults that need IKR (enterGateFactory != 0).
+    16	    bool public immutable admitEnabled;
+    17	
+    18	    mapping(address account => bool) public admitterFactory;
+    19	
+    20	    address transient admitted;
+    21	
+    22	    constructor(address _subGate, bool _admitEnabled) {
+    23	        subGate = _subGate;
+    24	        admitEnabled = _admitEnabled;
+    25	    }
+    26	
+    27	    function roleSetter() public view returns (address) {
+    28	        return IEnterSubGate(subGate).roleSetter(true);
+    29	    }
+    30	
+    31	    /// @dev If admitEnabled is false, adding admitter factories has no effect on admission.
+    32	    function addAdmitterFactory(address adapterFactory) external {
+    33	        require(msg.sender == roleSetter(), Unauthorized());
+    34	        admitterFactory[adapterFactory] = true;
+    35	        emit AddAdmitterFactory(adapterFactory);
+    36	    }
+    37	
+    38	    /// @dev Transiently allow a vault shareholder to increase credit in any market using this gate.
+    39	    /// @dev The caller must be debt-free, check the buyer holds its vault's shares, and clear admission in its own sale's buyer callback before token transfers.
+    40	    function admit(address user, address adapterFactory) external {
+    41	        require(admitEnabled, AdmitDisabled());
+    42	        require(
+    43	            admitterFactory[adapterFactory] && IMidnightAdapterFactory(adapterFactory).isCreated(msg.sender),
+    44	            Unauthorized()
+    45	        );
+    46	        admitted = user;
+    47	        emit Admit(msg.sender, user, adapterFactory);
+    48	    }
+    49	
+    50	    /// @dev Clear the admission, should be called from the buyer callback of the buyer's take.
+    51	    function unadmit() external {
+    52	        admitted = address(0);
+    53	    }
+    54	
+    55	    function canIncreaseCredit(address account) external view returns (bool) {
+    56	        return (admitted != address(0) && account == admitted) || IEnterSubGate(subGate).creditIncreaseAllowed(account);
+    57	    }
+    58	
+    59	    function canIncreaseDebt(address account) external view returns (bool) {
+    60	        return IEnterSubGate(subGate).debtIncreaseAllowed(account);
+    61	    }
+    62	}
+
+================================================================================
+FILE: src/adapters/midnight/gates/IKRCompatibleEnterGateFactory.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.37;
+     4	
+     5	import {IKRCompatibleEnterGate} from "./IKRCompatibleEnterGate.sol";
+     6	import {IIKRCompatibleEnterGateFactory} from "./interfaces/IIKRCompatibleEnterGateFactory.sol";
+     7	
+     8	contract IKRCompatibleEnterGateFactory is IIKRCompatibleEnterGateFactory {
+     9	    mapping(address account => bool) public isCreated;
+    10	
+    11	    /// @dev The salt is derived from msg.sender to prevent front-running issues. Bundles (shared msg.sender) must derive preSalt from the initiator too.
+    12	    function createIKRCompatibleEnterGate(address subGate, bool admitEnabled, bytes32 preSalt)
+    13	        external
+    14	        returns (address)
+    15	    {
+    16	        bytes32 salt = keccak256(abi.encode(preSalt, msg.sender));
+    17	        address gate = address(new IKRCompatibleEnterGate{salt: salt}(subGate, admitEnabled));
+    18	        isCreated[gate] = true;
+    19	        emit CreateIKRCompatibleEnterGate(msg.sender, gate, subGate, admitEnabled, preSalt);
+    20	        return gate;
+    21	    }
+    22	}
+
+================================================================================
+FILE: src/adapters/midnight/gates/WhitelistEnterSubGate.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.37;
+     4	
+     5	import {
+     6	    IWhitelistEnterSubGate,
+     7	    SET_IS_WHITELISTED_TYPEHASH,
+     8	    EIP712_DOMAIN_TYPEHASH
+     9	} from "./interfaces/IWhitelistEnterSubGate.sol";
+    10	
+    11	/// @dev This subgate restricts which accounts can increase their credit or debt in the markets of the enter gates that use it.
+    12	/// @dev Each side (credit, debt) has one whitelist for all these markets. Only whitelisted accounts can enter on that side.
+    13	/// @dev Each side has its own role setter and whitelisters.
+    14	/// @dev A side can be made open at deployment, letting any account enter on that side (forever).
+    15	/// @dev As with any enter gate, it does not prevent accounts from exiting the market.
+    16	/// @dev Use this contract through an enter gate, which can add admissions on top of these checks.
+    17	/// @dev If block.chainid changes (hard fork), the EIP-712 domain separator changes and previously signed messages are no longer valid.
+    18	contract WhitelistEnterSubGate is IWhitelistEnterSubGate {
+    19	    /// STORAGE ///
+    20	    bool public immutable CREDIT_OPEN;
+    21	    bool public immutable DEBT_OPEN;
+    22	
+    23	    mapping(bool creditSide => address) public roleSetter;
+    24	    mapping(bool creditSide => mapping(address account => bool)) public isWhitelister;
+    25	    mapping(bool creditSide => mapping(address whitelister => mapping(address account => uint256))) public nonces;
+    26	    mapping(bool creditSide => mapping(address account => bool)) public isWhitelisted;
+    27	
+    28	    /// CONSTRUCTOR ///
+    29	
+    30	    constructor(address _creditRoleSetter, address _debtRoleSetter, bool _creditOpen, bool _debtOpen) {
+    31	        roleSetter[true] = _creditRoleSetter;
+    32	        roleSetter[false] = _debtRoleSetter;
+    33	        CREDIT_OPEN = _creditOpen;
+    34	        DEBT_OPEN = _debtOpen;
+    35	        emit Constructor(_creditRoleSetter, _debtRoleSetter, _creditOpen, _debtOpen);
+    36	    }
+    37	
+    38	    /// SETTERS ///
+    39	
+    40	    function setRoleSetter(bool creditSide, address newRoleSetter) external {
+    41	        require(msg.sender == roleSetter[creditSide], NotRoleSetter());
+    42	        roleSetter[creditSide] = newRoleSetter;
+    43	        emit SetRoleSetter(creditSide, newRoleSetter);
+    44	    }
+    45	
+    46	    function setIsWhitelister(bool creditSide, address account, bool newIsWhitelister) external {
+    47	        require(msg.sender == roleSetter[creditSide], NotRoleSetter());
+    48	        isWhitelister[creditSide][account] = newIsWhitelister;
+    49	        emit SetIsWhitelister(creditSide, account, newIsWhitelister);
+    50	    }
+    51	
+    52	    function setIsWhitelisted(bool creditSide, address account, bool newIsWhitelisted) external {
+    53	        require(isWhitelister[creditSide][msg.sender], NotWhitelister());
+    54	        isWhitelisted[creditSide][account] = newIsWhitelisted;
+    55	        emit SetIsWhitelisted(msg.sender, creditSide, account, newIsWhitelisted);
+    56	    }
+    57	
+    58	    /// @dev Allows to batch setIsWhitelisted with the take, without requiring a transaction from the whitelister.
+    59	    function setIsWhitelistedWithSig(
+    60	        bool creditSide,
+    61	        address account,
+    62	        bool newIsWhitelisted,
+    63	        uint256 nonce,
+    64	        uint256 deadline,
+    65	        uint8 v,
+    66	        bytes32 r,
+    67	        bytes32 s
+    68	    ) external {
+    69	        require(deadline >= block.timestamp, DeadlineExpired());
+    70	        bytes32 hashStruct =
+    71	            keccak256(abi.encode(SET_IS_WHITELISTED_TYPEHASH, creditSide, account, newIsWhitelisted, nonce, deadline));
+    72	        bytes32 digest = keccak256(bytes.concat("\x19\x01", DOMAIN_SEPARATOR(), hashStruct));
+    73	        // forge-lint: disable-next-item(ecrecover) malleability is ok thanks to the nonce.
+    74	        address whitelister = ecrecover(digest, v, r, s);
+    75	        require(whitelister != address(0) && isWhitelister[creditSide][whitelister], InvalidSigner());
+    76	        uint256 previousNonce = nonces[creditSide][whitelister][account];
+    77	        if (nonce == previousNonce) {
+    78	            nonces[creditSide][whitelister][account] = previousNonce + 1;
+    79	            isWhitelisted[creditSide][account] = newIsWhitelisted;
+    80	        } else {
+    81	            require(nonce < previousNonce, InvalidNonce());
+    82	            require(isWhitelisted[creditSide][account] == newIsWhitelisted, WhitelistedStatusChanged());
+    83	        }
+    84	        emit SetIsWhitelistedWithSig(
+    85	            msg.sender, whitelister, creditSide, account, newIsWhitelisted, nonce, previousNonce
+    86	        );
+    87	    }
+    88	
+    89	    /// GETTERS ///
+    90	
+    91	    /// forge-lint: disable-next-item(mixed-case-function)
+    92	    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+    93	        return keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(this)));
+    94	    }
+    95	
+    96	    function creditIncreaseAllowed(address account) external view returns (bool) {
+    97	        return CREDIT_OPEN || isWhitelisted[true][account];
+    98	    }
+    99	
+   100	    function debtIncreaseAllowed(address account) external view returns (bool) {
+   101	        return DEBT_OPEN || isWhitelisted[false][account];
+   102	    }
+   103	
+   104	    /// MULTICALL ///
+   105	
+   106	    /// @dev Useful for EOAs to batch privileged calls.
+   107	    /// @dev Does not return anything, because accounts who would use the return data would be contracts, which can do the multicall themselves.
+   108	    function multicall(bytes[] calldata data) external {
+   109	        for (uint256 i = 0; i < data.length; i++) {
+   110	            (bool success, bytes memory returnData) = address(this).delegatecall(data[i]);
+   111	            if (!success) {
+   112	                assembly ("memory-safe") {
+   113	                    revert(add(32, returnData), mload(returnData))
+   114	                }
+   115	            }
+   116	        }
+   117	    }
+   118	}
+
+================================================================================
+FILE: src/adapters/midnight/gates/WhitelistEnterSubGateFactory.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.37;
+     4	
+     5	import {WhitelistEnterSubGate} from "./WhitelistEnterSubGate.sol";
+     6	import {IWhitelistEnterSubGateFactory} from "./interfaces/IWhitelistEnterSubGateFactory.sol";
+     7	
+     8	contract WhitelistEnterSubGateFactory is IWhitelistEnterSubGateFactory {
+     9	    mapping(address subGate => bool) public isCreated;
+    10	
+    11	    /// @dev The salt is derived from msg.sender to prevent front-running issues. Bundles (shared msg.sender) must derive preSalt from the initiator too.
+    12	    function createWhitelistEnterSubGate(
+    13	        address creditRoleSetter,
+    14	        address debtRoleSetter,
+    15	        bool creditOpen,
+    16	        bool debtOpen,
+    17	        bytes32 preSalt
+    18	    ) external returns (address) {
+    19	        bytes32 salt = keccak256(abi.encode(preSalt, msg.sender));
+    20	        address subGate =
+    21	            address(new WhitelistEnterSubGate{salt: salt}(creditRoleSetter, debtRoleSetter, creditOpen, debtOpen));
+    22	        isCreated[subGate] = true;
+    23	
+    24	        emit CreateWhitelistEnterSubGate(
+    25	            msg.sender, subGate, creditRoleSetter, debtRoleSetter, creditOpen, debtOpen, preSalt
+    26	        );
+    27	        return subGate;
+    28	    }
+    29	}
+
+================================================================================
+FILE: src/adapters/midnight/gates/interfaces/IEnterGateFactory.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	interface IEnterGateFactory {
+     6	    function isCreated(address account) external view returns (bool);
+     7	}
+
+================================================================================
+FILE: src/adapters/midnight/gates/interfaces/IEnterSubGate.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	/// @dev Permission checks shared by every market using the enter gates of this subgate.
+     6	interface IEnterSubGate {
+     7	    function roleSetter(bool creditSide) external view returns (address);
+     8	    function creditIncreaseAllowed(address account) external view returns (bool);
+     9	    function debtIncreaseAllowed(address account) external view returns (bool);
+    10	}
+
+================================================================================
+FILE: src/adapters/midnight/gates/interfaces/IIKRCompatibleEnterGate.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IEnterGate} from "../../../../../lib/midnight/src/interfaces/IGate.sol";
+     6	
+     7	interface IIKRCompatibleEnterGate is IEnterGate {
+     8	    /* EVENTS */
+     9	
+    10	    event AddAdmitterFactory(address indexed adapterFactory);
+    11	    event Admit(address indexed caller, address indexed user, address indexed adapterFactory);
+    12	
+    13	    /* ERRORS */
+    14	
+    15	    error Unauthorized();
+    16	    error AdmitDisabled();
+    17	
+    18	    /* FUNCTIONS */
+    19	
+    20	    function subGate() external view returns (address);
+    21	    function admitEnabled() external view returns (bool);
+    22	    function admitterFactory(address account) external view returns (bool);
+    23	    function roleSetter() external view returns (address);
+    24	    function addAdmitterFactory(address adapterFactory) external;
+    25	    function admit(address user, address adapterFactory) external;
+    26	    function unadmit() external;
+    27	}
+
+================================================================================
+FILE: src/adapters/midnight/gates/interfaces/IIKRCompatibleEnterGateFactory.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IEnterGateFactory} from "./IEnterGateFactory.sol";
+     6	
+     7	interface IIKRCompatibleEnterGateFactory is IEnterGateFactory {
+     8	    /* EVENTS */
+     9	
+    10	    event CreateIKRCompatibleEnterGate(
+    11	        address indexed caller,
+    12	        address indexed ikrCompatibleEnterGate,
+    13	        address indexed subGate,
+    14	        bool admitEnabled,
+    15	        bytes32 preSalt
+    16	    );
+    17	
+    18	    /* FUNCTIONS */
+    19	
+    20	    function createIKRCompatibleEnterGate(address subGate, bool admitEnabled, bytes32 preSalt)
+    21	        external
+    22	        returns (address);
+    23	}
+
+================================================================================
+FILE: src/adapters/midnight/gates/interfaces/IWhitelistEnterSubGate.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IEnterSubGate} from "./IEnterSubGate.sol";
+     6	
+     7	/// @dev keccak256("SetIsWhitelisted(bool creditSide,address account,bool newIsWhitelisted,uint256 nonce,uint256 deadline)").
+     8	bytes32 constant SET_IS_WHITELISTED_TYPEHASH = 0xa19ec4634ebb855ea0b75237f7a684a4cb96e8cdae8536e4128409e9ea8d4982;
+     9	
+    10	/// @dev keccak256("EIP712Domain(uint256 chainId,address verifyingContract)").
+    11	bytes32 constant EIP712_DOMAIN_TYPEHASH = 0x47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218;
+    12	
+    13	interface IWhitelistEnterSubGate is IEnterSubGate {
+    14	    /// ERRORS ///
+    15	    error DeadlineExpired();
+    16	    error InvalidSigner();
+    17	    error InvalidNonce();
+    18	    error NotRoleSetter();
+    19	    error NotWhitelister();
+    20	    error WhitelistedStatusChanged();
+    21	
+    22	    /// EVENTS ///
+    23	    event Constructor(address indexed creditRoleSetter, address indexed debtRoleSetter, bool creditOpen, bool debtOpen);
+    24	    event SetRoleSetter(bool creditSide, address indexed newRoleSetter);
+    25	    event SetIsWhitelister(bool creditSide, address indexed account, bool newIsWhitelister);
+    26	    event SetIsWhitelisted(
+    27	        address indexed whitelister, bool creditSide, address indexed account, bool newIsWhitelisted
+    28	    );
+    29	    event SetIsWhitelistedWithSig(
+    30	        address caller,
+    31	        address indexed whitelister,
+    32	        bool creditSide,
+    33	        address indexed account,
+    34	        bool newIsWhitelisted,
+    35	        uint256 signatureNonce,
+    36	        uint256 previousNonce
+    37	    );
+    38	
+    39	    /// STORAGE GETTERS ///
+    40	    function CREDIT_OPEN() external view returns (bool);
+    41	    function DEBT_OPEN() external view returns (bool);
+    42	    function isWhitelister(bool creditSide, address account) external view returns (bool);
+    43	    function nonces(bool creditSide, address whitelister, address account) external view returns (uint256);
+    44	    function isWhitelisted(bool creditSide, address account) external view returns (bool);
+    45	
+    46	    /// SETTERS ///
+    47	    function setRoleSetter(bool creditSide, address newRoleSetter) external;
+    48	    function setIsWhitelister(bool creditSide, address account, bool newIsWhitelister) external;
+    49	    function setIsWhitelisted(bool creditSide, address account, bool newIsWhitelisted) external;
+    50	    function setIsWhitelistedWithSig(
+    51	        bool creditSide,
+    52	        address account,
+    53	        bool newIsWhitelisted,
+    54	        uint256 nonce,
+    55	        uint256 deadline,
+    56	        uint8 v,
+    57	        bytes32 r,
+    58	        bytes32 s
+    59	    ) external;
+    60	
+    61	    /// GETTERS ///
+    62	    function DOMAIN_SEPARATOR() external view returns (bytes32);
+    63	
+    64	    /// MULTICALL ///
+    65	    function multicall(bytes[] calldata data) external;
+    66	}
+
+================================================================================
+FILE: src/adapters/midnight/gates/interfaces/IWhitelistEnterSubGateFactory.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	interface IWhitelistEnterSubGateFactory {
+     6	    /// EVENTS ///
+     7	    event CreateWhitelistEnterSubGate(
+     8	        address indexed caller,
+     9	        address indexed subGate,
+    10	        address creditRoleSetter,
+    11	        address debtRoleSetter,
+    12	        bool creditOpen,
+    13	        bool debtOpen,
+    14	        bytes32 preSalt
+    15	    );
+    16	
+    17	    /// STORAGE GETTERS ///
+    18	    function isCreated(address subGate) external view returns (bool);
+    19	
+    20	    /// FUNCTIONS ///
+    21	    function createWhitelistEnterSubGate(
+    22	        address creditRoleSetter,
+    23	        address debtRoleSetter,
+    24	        bool creditOpen,
+    25	        bool debtOpen,
+    26	        bytes32 preSalt
+    27	    ) external returns (address);
+    28	}
+
+================================================================================
+FILE: src/adapters/midnight/interfaces/IMidnightAdapter.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IAdapter} from "../../../interfaces/IAdapter.sol";
+     6	import {Market, Offer} from "../../../../lib/midnight/src/interfaces/IMidnight.sol";
+     7	import {IBuyCallback, ISellCallback} from "../../../../lib/midnight/src/interfaces/ICallbacks.sol";
+     8	import {IRatifier} from "../../../../lib/midnight/src/interfaces/IRatifier.sol";
+     9	
+    10	struct MarketData {
+    11	    uint128 netCredit;
+    12	    /// @dev WAD-scaled simple interest rate per second earned on the net credit, so net of Midnight fees.
+    13	    uint64 netRate;
+    14	    uint40 maturity;
+    15	    uint8 index;
+    16	    /// @dev Allows selling with arbitrary loss on the market, down to minForceSellPrice, also after maturity.
+    17	    /// @dev When activated, netRate isn't reduced on losses due to selling this market.
+    18	    /// @dev When activated, buying is prevented.
+    19	    bool forceSellable;
+    20	    bool forceRemoved;
+    21	    /// @dev Minimum price of a maker or taker sale while forceSellable, per unit of sold net credit (WAD = face value).
+    22	    uint256 minForceSellPrice;
+    23	}
+    24	
+    25	/// @dev This interface is used for factorizing IMidnightAdapterStaticTyping and IMidnightAdapter.
+    26	/// @dev Consider using the IMidnightAdapter interface instead of this one.
+    27	interface IMidnightAdapterBase is IAdapter, IBuyCallback, ISellCallback, IRatifier {
+    28	    /* EVENTS */
+    29	
+    30	    event Constructor(
+    31	        address indexed parentVault, address indexed midnight, uint256[] durations, address enterGateFactory
+    32	    );
+    33	    event Submit(bytes4 indexed selector, bytes data, uint256 executableAt);
+    34	    event Revoke(address indexed sender, bytes4 indexed selector, bytes data);
+    35	    event Accept(bytes4 indexed selector, bytes data);
+    36	    event Abdicate(bytes4 indexed selector);
+    37	    event IncreaseTimelock(bytes4 indexed selector, uint256 newDuration);
+    38	    event DecreaseTimelock(bytes4 indexed selector, uint256 newDuration);
+    39	    event SetIsSubRatifier(address indexed sender, address indexed subRatifier, bool newIsSubRatifier);
+    40	    event SetSkimRecipient(address indexed newSkimRecipient);
+    41	    event IncreaseMinNetBuyRate(uint256 newMinNetBuyRate);
+    42	    event DecreaseMinNetBuyRate(uint256 newMinNetBuyRate);
+    43	    event IncreaseMaxTtm(uint256 newMaxTtm);
+    44	    event DecreaseMaxTtm(address indexed sender, uint256 newMaxTtm);
+    45	    event IncreaseShortfallAllowance(uint256 newShortfallAllowance);
+    46	    event DecreaseShortfallAllowance(uint256 newShortfallAllowance);
+    47	    event IncreaseMaxNetSellRate(uint256 newMaxNetSellRate);
+    48	    event DecreaseMaxNetSellRate(uint256 newMaxNetSellRate);
+    49	    event SetMinForceSellPrice(bytes32 indexed marketId, uint256 newMinForceSellPrice);
+    50	    event SetForceSellable(bytes32 indexed marketId);
+    51	    event UnsetForceSellable(address indexed sender, bytes32 indexed marketId);
+    52	    event SetConsumed(address indexed sender, bytes32 indexed group, uint256 amount);
+    53	    event Skim(address indexed token, uint256 assets);
+    54	    event Take(address indexed sender);
+    55	    event WithdrawToVault(bytes32 indexed marketId, uint256 withdrawnAssets, uint256 newNetCredit);
+    56	    event ForceDeallocate(bytes32 indexed marketId, uint256 assets, uint256 newNetCredit);
+    57	    event ForceRemove(bytes32 indexed marketId, uint256 netCredit);
+    58	    event Buy(
+    59	        bytes32 indexed marketId, uint256 buyerAssets, uint256 boughtNetCredit, uint256 newNetCredit, uint256 newNetRate
+    60	    );
+    61	    event Sell(
+    62	        bytes32 indexed marketId,
+    63	        uint256 sellerAssets,
+    64	        uint256 soldNetCredit,
+    65	        uint256 newNetCredit,
+    66	        uint256 shortfall,
+    67	        uint256 newShortfallAllowance
+    68	    );
+    69	    event ReduceRate(bytes32 indexed marketId, uint256 newRate);
+    70	
+    71	    /* ERRORS */
+    72	
+    73	    error Abdicated();
+    74	    error AutomaticallyTimelocked();
+    75	    error DataAlreadyPending();
+    76	    error DataNotTimelocked();
+    77	    error DataTooLong();
+    78	    error DurationAbsoluteCapExceeded();
+    79	    error DurationRelativeCapExceeded();
+    80	    error DurationZeroAbsoluteCap();
+    81	    error TooManyDurations();
+    82	    error DurationsNotIncreasing();
+    83	    error DurationTooHigh();
+    84	    error BuyAtLoss();
+    85	    error UnauthorizedBuy();
+    86	    error BuyPostMaturity();
+    87	    error BuyTtmTooHigh();
+    88	    error IncorrectCallbackAddress();
+    89	    error IncorrectEnterGate();
+    90	    error IncorrectMaker();
+    91	    error IncorrectReceiver();
+    92	    error InvalidLength();
+    93	    error LoanAssetMismatch();
+    94	    error MaxTtmTooHigh();
+    95	    error MaxTtmTooLow();
+    96	    error MaxNetSellRateTooLow();
+    97	    error MaxNetSellRateTooHigh();
+    98	    error MinNetBuyRateTooLow();
+    99	    error MinNetBuyRateTooHigh();
+   100	    error NotAuthorized();
+   101	    error NotMidnight();
+   102	    error NotSelf();
+   103	    error NonEmptyCallbackData();
+   104	    error OtherSellInProgress();
+   105	    error NetBuyRateTooLow();
+   106	    error ShortfallAllowanceExceeded();
+   107	    error ShortfallTooHigh();
+   108	    error SelfAllocationOnly();
+   109	    error SellInProgress();
+   110	    error ForceSellPriceTooLow();
+   111	    error NetSellRateTooHigh();
+   112	    error SubRatifierFailed();
+   113	    error TakerHasNoShares();
+   114	    error TimelockNotDecreasing();
+   115	    error TimelockNotExpired();
+   116	    error TimelockNotIncreasing();
+   117	    error TooManyMarkets();
+   118	    error ForceRemoved();
+   119	
+   120	    /* FUNCTIONS */
+   121	
+   122	    function factory() external view returns (address);
+   123	    function asset() external view returns (address);
+   124	    function marketIds(uint256) external view returns (bytes32);
+   125	    function marketIdsLength() external view returns (uint256);
+   126	    function MAX_MARKETS() external view returns (uint256);
+   127	    function MAX_DURATIONS() external view returns (uint256);
+   128	    function midnight() external view returns (address);
+   129	    function enterGateFactory() external view returns (address);
+   130	    function adapterId() external view returns (bytes32);
+   131	    function packedDurations() external view returns (bytes32);
+   132	    function maxTtm() external view returns (uint128);
+   133	    function skimRecipient() external view returns (address);
+   134	    function minNetBuyRate() external view returns (uint128);
+   135	    function shortfallAllowance() external view returns (uint128);
+   136	    function inProgressBuyMarketId() external view returns (bytes32);
+   137	    function inProgressBuyNetCredit() external view returns (uint256);
+   138	    function inProgressBuyNetRate() external view returns (uint64);
+   139	    function admitting() external view returns (bool);
+   140	    function maxNetSellRate() external view returns (uint128);
+   141	    function timelock(bytes4 selector) external view returns (uint256);
+   142	    function abdicated(bytes4 selector) external view returns (bool);
+   143	    function executableAt(bytes memory data) external view returns (uint256);
+   144	    function multicall(bytes[] calldata data) external;
+   145	    function submit(bytes calldata data) external;
+   146	    function revoke(bytes calldata data) external;
+   147	    function increaseTimelock(bytes4 selector, uint256 newDuration) external;
+   148	    function decreaseTimelock(bytes4 selector, uint256 newDuration) external;
+   149	    function abdicate(bytes4 selector) external;
+   150	    function increaseMinNetBuyRate(uint256 newMinNetBuyRate) external;
+   151	    function decreaseMinNetBuyRate(uint256 newMinNetBuyRate) external;
+   152	    function increaseMaxTtm(uint256 newMaxTtm) external;
+   153	    function decreaseMaxTtm(uint256 newMaxTtm) external;
+   154	    function increaseShortfallAllowance(uint256 allowanceIncrease) external;
+   155	    function decreaseShortfallAllowance(uint256 allowanceDecrease) external;
+   156	    function increaseMaxNetSellRate(uint256 newMaxNetSellRate) external;
+   157	    function decreaseMaxNetSellRate(uint256 newMaxNetSellRate) external;
+   158	    /// @dev Curator-only and immediate in either direction.
+   159	    function setMinForceSellPrice(bytes32 marketId, uint256 newMinForceSellPrice) external;
+   160	    function setForceSellable(bytes32 marketId) external;
+   161	    function unsetForceSellable(bytes32 marketId) external;
+   162	    function isSubRatifier(address subRatifier) external view returns (bool);
+   163	    function setIsSubRatifier(address subRatifier, bool newIsSubRatifier) external;
+   164	    function setSkimRecipient(address newSkimRecipient) external;
+   165	    function skim(address token) external;
+   166	    function durations() external view returns (uint256[] memory);
+   167	    function durationsLength() external view returns (uint256);
+   168	    function durationAllocations(uint256 length) external view returns (uint256[] memory);
+   169	    function forceRemove(bytes32 marketId) external;
+   170	    function take(Offer memory offer, bytes calldata ratifierData, uint256 units, bytes calldata takerCallbackData)
+   171	        external;
+   172	    function setConsumed(bytes32 group, uint128 amount) external;
+   173	    function ids(Market memory market) external view returns (bytes32[] memory);
+   174	    function parentVault() external view returns (address);
+   175	}
+   176	
+   177	/// @dev This interface is inherited by MidnightAdapter so that function signatures are checked by the compiler.
+   178	/// @dev Consider using the IMidnightAdapter interface instead of this one.
+   179	interface IMidnightAdapterStaticTyping is IMidnightAdapterBase {
+   180	    function marketData(bytes32 marketId)
+   181	        external
+   182	        view
+   183	        returns (
+   184	            uint128 netCredit,
+   185	            uint64 netRate,
+   186	            uint40 maturity,
+   187	            uint8 index,
+   188	            bool forceSellable,
+   189	            bool forceRemoved,
+   190	            uint256 minForceSellPrice
+   191	        );
+   192	}
+   193	
+   194	/// @dev Use this interface for MidnightAdapter to have access to all the functions with the appropriate function signatures.
+   195	interface IMidnightAdapter is IMidnightAdapterBase {
+   196	    function marketData(bytes32 marketId) external view returns (MarketData memory);
+   197	}
+
+================================================================================
+FILE: src/adapters/midnight/interfaces/IMidnightAdapterFactory.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	interface IMidnightAdapterFactory {
+     6	    /* EVENTS */
+     7	
+     8	    event CreateMidnightAdapterFactory(address indexed midnight);
+     9	    event CreateMidnightAdapter(
+    10	        address indexed caller,
+    11	        address indexed parentVault,
+    12	        uint256[] durations,
+    13	        bytes32 preSalt,
+    14	        address indexed midnightAdapter,
+    15	        address enterGateFactory
+    16	    );
+    17	
+    18	    /* FUNCTIONS */
+    19	
+    20	    function midnight() external view returns (address);
+    21	    function isCreated(address account) external view returns (bool);
+    22	    function createMidnightAdapter(
+    23	        address parentVault,
+    24	        uint256[] calldata durations,
+    25	        address enterGateFactory,
+    26	        bytes32 preSalt
+    27	    ) external returns (address);
+    28	}
+
+================================================================================
+FILE: src/adapters/midnight/libraries/PackedDurationsLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	library PackedDurationsLib {
+     6	    /// @dev Assumes index < 8. Otherwise the return value is unspecified.
+     7	    function get(bytes32 durations, uint256 index) internal pure returns (uint256) {
+     8	        unchecked {
+     9	            // forge-lint: disable-next-item(unsafe-typecast) durations fit in 32 bits.
+    10	            return uint32(uint256(durations >> (32 * index)));
+    11	        }
+    12	    }
+    13	
+    14	    /// @dev Assumes length <= 8.
+    15	    function unpack(bytes32 packedDurations, uint256 length) internal pure returns (uint256[] memory) {
+    16	        uint256[] memory durations = new uint256[](length);
+    17	        for (uint256 i = 0; i < length; i++) {
+    18	            durations[i] = get(packedDurations, i);
+    19	        }
+    20	        return durations;
+    21	    }
+    22	
+    23	    /// @dev Assumes durations.length <= 8 and that each duration fits in 32 bits.
+    24	    function pack(uint256[] memory durations) internal pure returns (bytes32) {
+    25	        bytes32 packedDurations;
+    26	        for (uint256 i = 0; i < durations.length; i++) {
+    27	            packedDurations |= bytes32(durations[i] << (32 * i));
+    28	        }
+    29	        return packedDurations;
+    30	    }
+    31	}
+
+================================================================================
+FILE: src/adapters/midnight/ratifiers/MidnightAdapterPriceRatifierV1.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.37;
+     4	
+     5	import {
+     6	    IMidnightAdapterPriceRatifierV1,
+     7	    Ratification,
+     8	    EIP712_DOMAIN_TYPEHASH
+     9	} from "./interfaces/IMidnightAdapterPriceRatifierV1.sol";
+    10	import {SET_IS_ROOT_RATIFIED_SUCCESS} from "../../../../lib/midnight/src/ratifiers/interfaces/IRatifiersV1Common.sol";
+    11	import {IMidnight, Offer} from "../../../../lib/midnight/src/interfaces/IMidnight.sol";
+    12	import {CALLBACK_SUCCESS} from "../../../../lib/midnight/src/libraries/ConstantsLib.sol";
+    13	import {HashLib} from "../../../../lib/midnight/src/ratifiers/libraries/HashLib.sol";
+    14	
+    15	import {IVaultV2} from "../../../interfaces/IVaultV2.sol";
+    16	import {IMidnightAdapter} from "../interfaces/IMidnightAdapter.sol";
+    17	
+    18	/// @dev See comments in lib/midnight/src/ratifiers/PriceRatifierV1.sol. The difference is that roots are ratified by the parent vault's allocators and sentinels instead of the maker's authorized addresses.
+    19	/// @dev Allocators of the adapter's parent vault can ratify or unratify roots; sentinels can only unratify.
+    20	/// @dev Allocators and sentinels can authorize other addresses through the adapter's Midnight instance to act on their behalf.
+    21	/// @dev Approved roots remain ratified after an allocator is removed, until explicitly unratified.
+    22	contract MidnightAdapterPriceRatifierV1 is IMidnightAdapterPriceRatifierV1 {
+    23	    mapping(address maker => mapping(bytes32 root => Ratification)) public ratification;
+    24	
+    25	    function isRootRatified(address maker, bytes32 root) external view returns (bool) {
+    26	        return ratification[maker][root].isRootRatified;
+    27	    }
+    28	
+    29	    function rootNonce(address maker, bytes32 root) external view returns (uint128) {
+    30	        return ratification[maker][root].rootNonce;
+    31	    }
+    32	
+    33	    function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified, address onBehalf)
+    34	        external
+    35	        returns (bytes32)
+    36	    {
+    37	        address parentVault = IMidnightAdapter(maker).parentVault();
+    38	        require(
+    39	            (IVaultV2(parentVault).isAllocator(onBehalf)
+    40	                    || (!newIsRootRatified && IVaultV2(parentVault).isSentinel(onBehalf)))
+    41	                && (msg.sender == onBehalf
+    42	                    || IMidnight(IMidnightAdapter(maker).midnight()).isAuthorized(onBehalf, msg.sender)),
+    43	            Unauthorized()
+    44	        );
+    45	        ratification[maker][root].isRootRatified = newIsRootRatified;
+    46	        emit SetIsRootRatified(msg.sender, onBehalf, maker, root, newIsRootRatified);
+    47	        return SET_IS_ROOT_RATIFIED_SUCCESS;
+    48	    }
+    49	
+    50	    /// @dev Permissioned to not let people extract the signature of a batch and start taking before or take even though the batch reverted.
+    51	    /// @dev The signer must be an allocator, or a sentinel when unratifying. The caller must be the signer or be authorized by the signer on Midnight.
+    52	    function setIsRootRatifiedWithSig(
+    53	        address maker,
+    54	        bytes32 root,
+    55	        uint256 height,
+    56	        bool newIsRootRatified,
+    57	        uint128 nonce,
+    58	        uint256 deadline,
+    59	        uint8 v,
+    60	        bytes32 r,
+    61	        bytes32 s
+    62	    ) external returns (bytes32) {
+    63	        address parentVault = IMidnightAdapter(maker).parentVault();
+    64	        require(deadline >= block.timestamp, DeadlineExpired());
+    65	        bytes32 hashStruct = keccak256(
+    66	            abi.encode(
+    67	                HashLib.priceRatifierV1OfferTreeTypeHash(height), maker, root, newIsRootRatified, nonce, deadline
+    68	            )
+    69	        );
+    70	        bytes32 digest = keccak256(bytes.concat("\x19\x01", DOMAIN_SEPARATOR(), hashStruct));
+    71	        // forge-lint: disable-next-item(ecrecover) malleability is ok thanks to the nonce.
+    72	        address _signer = ecrecover(digest, v, r, s);
+    73	        require(_signer != address(0), InvalidSignature());
+    74	        require(
+    75	            (IVaultV2(parentVault).isAllocator(_signer)
+    76	                    || (!newIsRootRatified && IVaultV2(parentVault).isSentinel(_signer)))
+    77	                && (msg.sender == _signer
+    78	                    || IMidnight(IMidnightAdapter(maker).midnight()).isAuthorized(_signer, msg.sender)),
+    79	            Unauthorized()
+    80	        );
+    81	        Ratification memory _ratification = ratification[maker][root];
+    82	        if (nonce == _ratification.rootNonce) {
+    83	            ratification[maker][root] = Ratification({isRootRatified: newIsRootRatified, rootNonce: nonce + 1});
+    84	        } else {
+    85	            require(nonce < _ratification.rootNonce, InvalidNonce());
+    86	            require(_ratification.isRootRatified == newIsRootRatified, RatifiedStatusChanged());
+    87	        }
+    88	        emit SetIsRootRatifiedWithSig(
+    89	            msg.sender, _signer, maker, root, height, newIsRootRatified, nonce, _ratification.rootNonce
+    90	        );
+    91	        return SET_IS_ROOT_RATIFIED_SUCCESS;
+    92	    }
+    93	
+    94	    /// forge-lint: disable-next-item(mixed-case-function)
+    95	    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+    96	        return keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(this)));
+    97	    }
+    98	
+    99	    function isRatified(Offer memory offer, bytes memory ratifierData, address taker) external view returns (bytes32) {
+   100	        (bytes32 root, uint256 leafIndex, bytes32[] memory proof, address allowedTaker) =
+   101	            abi.decode(ratifierData, (bytes32, uint256, bytes32[], address));
+   102	        require(allowedTaker == address(0) || taker == allowedTaker, UnauthorizedTaker());
+   103	        require(
+   104	            HashLib.isLeaf(root, HashLib.hashPriceRatifierV1Offer(offer, allowedTaker), leafIndex, proof),
+   105	            InvalidProof()
+   106	        );
+   107	        require(ratification[offer.maker][root].isRootRatified, NotRatified());
+   108	        return CALLBACK_SUCCESS;
+   109	    }
+   110	}
+
+================================================================================
+FILE: src/adapters/midnight/ratifiers/MidnightAdapterRateRatifierV1.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.37;
+     4	
+     5	import {
+     6	    IMidnightAdapterRateRatifierV1,
+     7	    Ratification,
+     8	    EIP712_DOMAIN_TYPEHASH
+     9	} from "./interfaces/IMidnightAdapterRateRatifierV1.sol";
+    10	import {SET_IS_ROOT_RATIFIED_SUCCESS} from "../../../../lib/midnight/src/ratifiers/interfaces/IRatifiersV1Common.sol";
+    11	import {IMidnight, Offer} from "../../../../lib/midnight/src/interfaces/IMidnight.sol";
+    12	import {CALLBACK_SUCCESS, WAD} from "../../../../lib/midnight/src/libraries/ConstantsLib.sol";
+    13	import {TickLib} from "../../../../lib/midnight/src/libraries/TickLib.sol";
+    14	import {UtilsLib} from "../../../../lib/midnight/src/libraries/UtilsLib.sol";
+    15	import {HashLib} from "../../../../lib/midnight/src/ratifiers/libraries/HashLib.sol";

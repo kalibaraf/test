@@ -1,0 +1,1500 @@
+
+================================================================================
+FILE: lib/midnight/src/interfaces/ICallbacks.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {Market} from "./IMidnight.sol";
+     6	
+     7	// forgefmt: disable-start
+     8	interface IBuyCallback {
+     9	    function onBuy(bytes32 id, Market memory market, uint256 buyerAssets, uint256 units, uint256 pendingFeeIncrease, address buyer, bytes memory data) external returns (bytes32);
+    10	}
+    11	
+    12	interface ISellCallback {
+    13	    function onSell(bytes32 id, Market memory market, uint256 sellerAssets, uint256 units, uint256 pendingFeeDecrease, address seller, address receiver, bytes memory data) external returns (bytes32);
+    14	}
+    15	
+    16	interface ILiquidateCallback {
+    17	    function onLiquidate(address caller, bytes32 id, Market memory market, uint256 collateralIndex, uint256 seizedAssets, uint256 repaidUnits, address borrower, address receiver, bytes memory data, uint256 badDebt) external returns (bytes32);
+    18	}
+    19	
+    20	interface IRepayCallback {
+    21	    function onRepay(bytes32 id, Market memory market, uint256 units, address onBehalf, bytes memory data) external returns (bytes32);
+    22	}
+    23	
+    24	interface IFlashLoanCallback {
+    25	    function onFlashLoan(address caller, address[] memory tokens, uint256[] memory assets, bytes memory data) external returns (bytes32);
+    26	}
+    27	
+    28	interface IBuyerAssetsBound {
+    29	    function buyerAssetsBound(bytes32 id, Market memory market, address buyer, bytes memory data) external view returns (uint256);
+    30	}
+    31	// forgefmt: disable-end
+
+================================================================================
+FILE: lib/midnight/src/interfaces/IERC20.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	interface IERC20 {
+     6	    function transfer(address receiver, uint256 amount) external returns (bool);
+     7	    function transferFrom(address sender, address receiver, uint256 amount) external returns (bool);
+     8	}
+
+================================================================================
+FILE: lib/midnight/src/interfaces/IGate.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	interface IEnterGate {
+     6	    function canIncreaseCredit(address account) external view returns (bool);
+     7	    function canIncreaseDebt(address account) external view returns (bool);
+     8	}
+     9	
+    10	interface ILiquidatorGate {
+    11	    function canLiquidate(address account) external view returns (bool);
+    12	}
+
+================================================================================
+FILE: lib/midnight/src/interfaces/IMidnight.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	struct Market {
+     6	    uint256 chainId;
+     7	    address midnight;
+     8	    address loanToken;
+     9	    CollateralParams[] collateralParams;
+    10	    uint256 maturity;
+    11	    uint256 rcfThreshold;
+    12	    address enterGate;
+    13	    address liquidatorGate;
+    14	}
+    15	
+    16	struct CollateralParams {
+    17	    address token;
+    18	    uint256 lltv;
+    19	    uint256 liquidationCursor;
+    20	    address oracle;
+    21	}
+    22	
+    23	struct Offer {
+    24	    Market market;
+    25	    bool buy;
+    26	    address maker;
+    27	    uint256 start;
+    28	    uint256 expiry;
+    29	    uint256 tick;
+    30	    bytes32 group;
+    31	    address callback;
+    32	    bytes callbackData;
+    33	    address receiverIfMakerIsSeller;
+    34	    address ratifier;
+    35	    bool reduceOnly;
+    36	    uint128 maxUnits;
+    37	    uint128 maxAssets; // buyerAssets if offer.buy else sellerAssets
+    38	    uint256 continuousFeeCap;
+    39	}
+    40	
+    41	/// @dev Settlement fee cbp values and the continuous fee are 0 until the market is created, then set to the default values.
+    42	struct MarketState {
+    43	    uint128 totalUnits;
+    44	    uint128 lossFactor;
+    45	    uint128 withdrawable;
+    46	    uint128 continuousFeeCredit;
+    47	    uint16 settlementFeeCbp0;
+    48	    uint16 settlementFeeCbp1;
+    49	    uint16 settlementFeeCbp2;
+    50	    uint16 settlementFeeCbp3;
+    51	    uint16 settlementFeeCbp4;
+    52	    uint16 settlementFeeCbp5;
+    53	    uint16 settlementFeeCbp6;
+    54	    uint32 continuousFee;
+    55	    uint8 tickSpacing;
+    56	}
+    57	
+    58	struct Position {
+    59	    uint128 credit;
+    60	    uint128 pendingFee;
+    61	    uint128 lastLossFactor;
+    62	    uint128 lastAccrual;
+    63	    uint128 debt;
+    64	    uint128 collateralBitmap;
+    65	    uint128[128] collateral;
+    66	}
+    67	
+    68	interface IMidnight {
+    69	    /// ERRORS ///
+    70	    error AlreadyConsumed();
+    71	    error BuyerGatedFromIncreasingCredit();
+    72	    error CannotIncreaseDebtPostMaturity();
+    73	    error CollateralParamsNotSorted();
+    74	    error ConsumedAssets();
+    75	    error ConsumedUnits();
+    76	    error ContinuousFeeAboveMax();
+    77	    error ContinuousFeeAboveOfferCap();
+    78	    error FeeNotMultipleOfFeeCbp();
+    79	    error InconsistentInput();
+    80	    error InvalidChainId();
+    81	    error InvalidFeeIndex();
+    82	    error InvalidLiquidationCursor();
+    83	    error InvalidLltv();
+    84	    error InvalidMaxLif();
+    85	    error InvalidMidnight();
+    86	    error InvalidOfferCaps();
+    87	    error InvalidTickSpacing();
+    88	    error LiquidationCursorNotEnabled();
+    89	    error LiquidatorGatedFromLiquidating();
+    90	    error LltvNotEnabled();
+    91	    error MakerCreditOrDebtIncreased();
+    92	    error MarketLossFactorMaxedOut();
+    93	    error MarketNotCreated();
+    94	    error MaturityTooFar();
+    95	    error MaxLifTooHigh();
+    96	    error NoCollateralParams();
+    97	    error NotBorrower();
+    98	    error NotLiquidatable();
+    99	    error OfferExpired();
+   100	    error OfferNotStarted();
+   101	    error OnlyFeeClaimer();
+   102	    error OnlyFeeSetter();
+   103	    error OnlyConfigurator();
+   104	    error OnlyTickSpacingSetter();
+   105	    error RatifierFailed();
+   106	    error RatifierUnauthorized();
+   107	    error RecoveryCloseFactorConditionsViolated();
+   108	    error SelfTake();
+   109	    error SellerGatedFromIncreasingDebt();
+   110	    error SellerIsLiquidatable();
+   111	    error SettlementFeeAboveMax();
+   112	    error TakerUnauthorized();
+   113	    error TickNotAccessible();
+   114	    error TooManyActivatedCollaterals();
+   115	    error TooManyCollateralParams();
+   116	    error Unauthorized();
+   117	    error UnhealthyBorrower();
+   118	    error UnusedReceiverMustBeZero();
+   119	    error WrongBuyCallbackReturnValue();
+   120	    error WrongFlashLoanCallbackReturnValue();
+   121	    error WrongLiquidateCallbackReturnValue();
+   122	    error WrongRepayCallbackReturnValue();
+   123	    error WrongSellCallbackReturnValue();
+   124	
+   125	    // forgefmt: disable-start
+   126	    /// STORAGE GETTERS ///
+   127	    function position(bytes32 id, address user) external view returns (uint128 credit, uint128 pendingFee, uint128 lastLossFactor, uint128 lastAccrual, uint128 debt, uint128 collateralBitmap);
+   128	    function marketState(bytes32 id) external view returns (uint128 totalUnits, uint128 lossFactor, uint128 withdrawable, uint128 continuousFeeCredit, uint16 settlementFeeCbp0, uint16 settlementFeeCbp1, uint16 settlementFeeCbp2, uint16 settlementFeeCbp3, uint16 settlementFeeCbp4, uint16 settlementFeeCbp5, uint16 settlementFeeCbp6, uint32 continuousFee, uint8 tickSpacing);
+   129	    function consumed(address user, bytes32 group) external view returns (uint128);
+   130	    function isAuthorized(address authorizer, address authorized) external view returns (bool);
+   131	    function defaultSettlementFeeCbp(address loanToken, uint256 index) external view returns (uint16);
+   132	    function defaultContinuousFee(address loanToken) external view returns (uint32);
+   133	    function claimableSettlementFee(address token) external view returns (uint256);
+   134	    function isLltvEnabled(uint256 lltv) external view returns (bool);
+   135	    function isLiquidationCursorEnabled(uint256 liquidationCursor) external view returns (bool);
+   136	    function configurator() external view returns (address);
+   137	    function feeSetter() external view returns (address);
+   138	    function feeClaimer() external view returns (address);
+   139	    function tickSpacingSetter() external view returns (address);
+   140	
+   141	    /// MULTICALL ///
+   142	    function multicall(bytes[] memory calls) external;
+   143	
+   144	    /// ADMIN FUNCTIONS ///
+   145	    function setConfigurator(address newConfigurator) external;
+   146	    function setFeeSetter(address newFeeSetter) external;
+   147	    function setFeeClaimer(address newFeeClaimer) external;
+   148	    function setTickSpacingSetter(address newTickSpacingSetter) external;
+   149	    function enableLltv(uint256 lltv) external;
+   150	    function enableLiquidationCursor(uint256 liquidationCursor) external;
+   151	    function setMarketTickSpacing(bytes32 id, uint256 newTickSpacing) external;
+   152	    function setMarketSettlementFee(bytes32 id, uint256 index, uint256 newSettlementFee) external;
+   153	    function setDefaultSettlementFee(address loanToken, uint256 index, uint256 newSettlementFee) external;
+   154	    function setMarketContinuousFee(bytes32 id, uint256 newContinuousFee) external;
+   155	    function setDefaultContinuousFee(address loanToken, uint256 newContinuousFee) external;
+   156	    function claimSettlementFee(address token, uint256 amount, address receiver) external;
+   157	    function claimContinuousFee(Market memory market, uint256 amount, address receiver) external;
+   158	
+   159	    /// ENTRY-POINTS ///
+   160	    function take(Offer memory offer, bytes memory ratifierData, uint256 units, address taker, address receiverIfTakerIsSeller, address takerCallback, bytes memory takerCallbackData) external returns (uint256 buyerAssets, uint256 sellerAssets);
+   161	    function withdraw(Market memory market, uint256 units, address onBehalf, address receiver) external;
+   162	    function repay(Market memory market, uint256 units, address onBehalf, address callback, bytes memory data) external;
+   163	    function supplyCollateral(Market memory market, uint256 collateralIndex, uint256 assets, address onBehalf) external;
+   164	    function withdrawCollateral(Market memory market, uint256 collateralIndex, uint256 assets, address onBehalf, address receiver) external;
+   165	    function liquidate(Market memory market, uint256 collateralIndex, uint256 seizedAssets, uint256 repaidUnits, address borrower, bool postMaturityMode, address receiver, address callback, bytes memory data) external returns (uint256 outputSeizedAssets, uint256 outputRepaidUnits);
+   166	    function setConsumed(bytes32 group, uint128 amount, address onBehalf) external;
+   167	    function setIsAuthorized(address authorized, bool newIsAuthorized, address onBehalf) external;
+   168	    function flashLoan(address[] memory tokens, uint256[] memory assets, address callback, bytes memory data) external;
+   169	    function touchMarket(Market memory market) external returns (bytes32);
+   170	
+   171	    /// SLASHING AND CONTINUOUS FEE ACCRUAL ///
+   172	    function updatePositionView(Market memory market, bytes32 id, address user) external view returns (uint128 newCredit, uint128 newPendingFee, uint128 accruedFee);
+   173	    function updatePosition(Market memory market, address user) external returns (uint128 newCredit, uint128 newPendingFee, uint128 accruedFee);
+   174	
+   175	    /// OTHER VIEW FUNCTIONS ///
+   176	    function lastLossFactor(bytes32 id, address user) external view returns (uint128);
+   177	    function collateralBitmap(bytes32 id, address user) external view returns (uint128);
+   178	    function collateral(bytes32 id, address user, uint256 index) external view returns (uint128);
+   179	    function toMarket(bytes32 id) external view returns (Market memory);
+   180	    function credit(bytes32 id, address user) external view returns (uint128);
+   181	    function debt(bytes32 id, address user) external view returns (uint128);
+   182	    function totalUnits(bytes32 id) external view returns (uint128);
+   183	    function lossFactor(bytes32 id) external view returns (uint128);
+   184	    function tickSpacing(bytes32 id) external view returns (uint8);
+   185	    function withdrawable(bytes32 id) external view returns (uint128);
+   186	    function settlementFeeCbps(bytes32 id) external view returns (uint16[7] memory);
+   187	    function continuousFee(bytes32 id) external view returns (uint32);
+   188	    function continuousFeeCredit(bytes32 id) external view returns (uint128);
+   189	    function pendingFee(bytes32 id, address user) external view returns (uint128);
+   190	    function lastAccrual(bytes32 id, address user) external view returns (uint128);
+   191	    function liquidationLocked(bytes32 id, address user) external view returns (bool);
+   192	    function isHealthy(Market memory market, bytes32 id, address borrower) external view returns (bool);
+   193	    function settlementFee(bytes32 id, uint256 timeToMaturity) external view returns (uint256);
+   194	    // forgefmt: disable-end
+   195	}
+
+================================================================================
+FILE: lib/midnight/src/interfaces/IOracle.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	interface IOracle {
+     6	    function price() external view returns (uint256);
+     7	}
+
+================================================================================
+FILE: lib/midnight/src/interfaces/IRatifier.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {Offer} from "./IMidnight.sol";
+     6	
+     7	interface IRatifier {
+     8	    function isRatified(Offer memory offer, bytes memory ratifierData, address taker) external view returns (bytes32);
+     9	}
+
+================================================================================
+FILE: lib/midnight/src/libraries/ConstantsLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {UtilsLib} from "./UtilsLib.sol";
+     6	
+     7	// forgefmt: disable-start
+     8	uint256 constant WAD = 1e18;
+     9	uint256 constant ORACLE_PRICE_SCALE = 1e36;
+    10	uint256 constant CBP = 1e12;
+    11	uint256 constant MAX_SETTLEMENT_FEE_0_DAYS = 0.000014e18;
+    12	uint256 constant MAX_SETTLEMENT_FEE_1_DAY = 0.000014e18;
+    13	uint256 constant MAX_SETTLEMENT_FEE_7_DAYS = 0.000098e18;
+    14	uint256 constant MAX_SETTLEMENT_FEE_30_DAYS = 0.000417e18;
+    15	uint256 constant MAX_SETTLEMENT_FEE_90_DAYS = 0.00125e18;
+    16	uint256 constant MAX_SETTLEMENT_FEE_180_DAYS = 0.0025e18;
+    17	uint256 constant MAX_SETTLEMENT_FEE_360_DAYS = 0.005e18;
+    18	uint32 constant MAX_CONTINUOUS_FEE = uint32(uint256(0.01e18) / uint256(365 days));
+    19	uint256 constant TIME_TO_MAX_LIF = 60 minutes;
+    20	uint256 constant MAX_COLLATERALS = 128;
+    21	uint256 constant MAX_COLLATERALS_PER_BORROWER = 16;
+    22	uint256 constant LIQUIDATION_LOCK_SLOT = uint256(keccak256("morpho.midnight.liquidationLocked"));
+    23	bytes32 constant CALLBACK_SUCCESS = keccak256("morpho.midnight.callbackSuccess");
+    24	uint8 constant DEFAULT_TICK_SPACING = 4;
+    25	
+    26	/// @dev Returns the max settlement fee for the given index.
+    27	function maxSettlementFee(uint256 index) pure returns (uint256) {
+    28	    return [MAX_SETTLEMENT_FEE_0_DAYS, MAX_SETTLEMENT_FEE_1_DAY, MAX_SETTLEMENT_FEE_7_DAYS, MAX_SETTLEMENT_FEE_30_DAYS, MAX_SETTLEMENT_FEE_90_DAYS, MAX_SETTLEMENT_FEE_180_DAYS, MAX_SETTLEMENT_FEE_360_DAYS][index];
+    29	}
+    30	
+    31	/// @dev Returns the max LIF for the given lltv and liquidationCursor.
+    32	function maxLif(uint256 lltv, uint256 liquidationCursor) pure returns (uint256) {
+    33	    return UtilsLib.mulDivDown(WAD, WAD, WAD - UtilsLib.mulDivDown(liquidationCursor, WAD - lltv, WAD));
+    34	}
+    35	// forgefmt: disable-end
+
+================================================================================
+FILE: lib/midnight/src/libraries/EventsLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {Market} from "../interfaces/IMidnight.sol";
+     6	
+     7	/// @dev id_ is used to avoid naming conflicts in indexers.
+     8	library EventsLib {
+     9	    // forgefmt: disable-start
+    10	    event Constructor(address indexed configurator);
+    11	    event SetConfigurator(address indexed configurator);
+    12	    event SetFeeSetter(address indexed feeSetter);
+    13	    event SetTickSpacingSetter(address indexed tickSpacingSetter);
+    14	    event EnableLltv(uint256 lltv);
+    15	    event EnableLiquidationCursor(uint256 liquidationCursor);
+    16	    event SetMarketTickSpacing(bytes32 indexed id_, uint256 newTickSpacing);
+    17	    event SetMarketSettlementFee(bytes32 indexed id_, uint256 indexed index, uint256 newSettlementFee);
+    18	    event SetDefaultSettlementFee(address indexed loanToken, uint256 indexed index, uint256 newSettlementFee);
+    19	    event SetFeeClaimer(address indexed feeClaimer);
+    20	    event SetMarketContinuousFee(bytes32 indexed id_, uint256 newContinuousFee);
+    21	    event SetDefaultContinuousFee(address indexed loanToken, uint256 newContinuousFee);
+    22	    event UpdatePosition(bytes32 indexed id_, address indexed user, uint256 creditDecrease, uint256 pendingFeeDecrease, uint256 accruedFee);
+    23	    event MarketCreated(Market market, bytes32 indexed id_);
+    24	    event Take(address caller, bytes32 offerHash, bytes32 indexed id_, bool offerIsBuy, address indexed maker, bytes32 group, address ratifier, bytes ratifierData, uint256 units, address indexed taker, uint256 buyerAssets, uint256 sellerAssets, uint256 consumed, uint256 buyerPendingFeeIncrease, uint256 sellerPendingFeeDecrease, int256 totalUnitsDelta, address receiver, address payer);
+    25	    event Withdraw(address caller, bytes32 indexed id_, uint256 units, address indexed onBehalf, address indexed receiver, uint256 pendingFeeDecrease);
+    26	    event Repay(address indexed caller, bytes32 indexed id_, uint256 units, address indexed onBehalf, address payer);
+    27	    event SupplyCollateral(address caller, bytes32 indexed id_, address indexed collateral, uint256 assets, address indexed onBehalf);
+    28	    event WithdrawCollateral(address caller, bytes32 indexed id_, address indexed collateral, uint256 assets, address indexed onBehalf, address receiver);
+    29	    event Liquidate(address caller, bytes32 indexed id_, address indexed collateral, uint256 seizedAssets, uint256 repaidUnits, address indexed borrower, bool postMaturityMode, address receiver, address payer, uint256 badDebt, uint256 latestLossFactor, uint256 latestContinuousFeeCredit);
+    30	    event SetConsumed(address indexed caller, bytes32 indexed group, uint256 amount, address indexed onBehalf);
+    31	    event FlashLoan(address indexed caller, address[] tokens, uint256[] assets, address indexed callback);
+    32	    event SetIsAuthorized(address indexed caller, address indexed authorized, bool newIsAuthorized, address indexed onBehalf);
+    33	    event ClaimContinuousFee(address indexed caller, bytes32 indexed id_, uint256 amount, address indexed receiver);
+    34	    event ClaimSettlementFee(address indexed caller, address indexed token, uint256 amount, address indexed receiver);
+    35	    // forgefmt: disable-end
+    36	}
+
+================================================================================
+FILE: lib/midnight/src/libraries/IdLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {Market} from "../interfaces/IMidnight.sol";
+     6	
+     7	library IdLib {
+     8	    error SStore2DeploymentFailed();
+     9	
+    10	    /// @dev Used as a prefix to some data, to give a creation code that deploys the data as runtime bytecode.
+    11	    /// @dev Explanation of the prefix:
+    12	    /// hex       opcode          stack              comments
+    13	    /// ------------------------------------------------------------------------------
+    14	    /// 60 0b     PUSH1 0x0b      [11]               11 = length(prefix)
+    15	    /// 38        CODESIZE        [codesize, 11]
+    16	    /// 03        SUB             [len]              with len = codesize - 11
+    17	    /// 80        DUP1            [len, len]
+    18	    /// 60 0b     PUSH1 0x0b      [11, len, len]     code offset = 11
+    19	    /// 5f        PUSH0           [0, 11, len, len]  mem offset = 0
+    20	    /// 39        CODECOPY        [len]              mem[0:len] <- code[11:11+len]
+    21	    /// 5f        PUSH0           [0, len]           return offset = 0
+    22	    /// f3        RETURN          []                 mem[0:len] is returned
+    23	    bytes constant SSTORE2_PREFIX = hex"600b380380600b5f395ff3";
+    24	
+    25	    function toId(Market memory market) internal pure returns (bytes32) {
+    26	        // forge-lint: disable-next-item(encode-packed-collision) there is no ambiguity since SSTORE2_PREFIX has a fixed size.
+    27	        return keccak256(
+    28	            abi.encodePacked(
+    29	                uint8(0xff),
+    30	                market.midnight,
+    31	                uint256(0),
+    32	                keccak256(abi.encodePacked(SSTORE2_PREFIX, abi.encode(market)))
+    33	            )
+    34	        );
+    35	    }
+    36	
+    37	    /// @dev Stores the market in the code of the contract at the address given by the last 20 bytes of its id.
+    38	    function storeInCode(Market memory market) internal returns (address create2Address) {
+    39	        // forge-lint: disable-next-item(encode-packed-collision) there is no ambiguity since SSTORE2_PREFIX has a fixed size.
+    40	        bytes memory creationCode = abi.encodePacked(SSTORE2_PREFIX, abi.encode(market));
+    41	        assembly ("memory-safe") {
+    42	            create2Address := create2(0, add(creationCode, 0x20), mload(creationCode), 0)
+    43	        }
+    44	        require(create2Address != address(0), SStore2DeploymentFailed());
+    45	    }
+    46	}
+
+================================================================================
+FILE: lib/midnight/src/libraries/SafeTransferLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {IERC20} from "../interfaces/IERC20.sol";
+     6	
+     7	library SafeTransferLib {
+     8	    error NoCode();
+     9	    error TransferFromReturnedFalse();
+    10	    error TransferReturnedFalse();
+    11	
+    12	    function safeTransfer(address token, address to, uint256 value) internal {
+    13	        require(token.code.length > 0, NoCode());
+    14	
+    15	        (bool success, bytes memory returndata) = token.call(abi.encodeCall(IERC20.transfer, (to, value)));
+    16	        if (!success) {
+    17	            assembly ("memory-safe") {
+    18	                revert(add(returndata, 0x20), mload(returndata))
+    19	            }
+    20	        }
+    21	        require(returndata.length == 0 || abi.decode(returndata, (bool)), TransferReturnedFalse());
+    22	    }
+    23	
+    24	    function safeTransferFrom(address token, address from, address to, uint256 value) internal {
+    25	        require(token.code.length > 0, NoCode());
+    26	
+    27	        (bool success, bytes memory returndata) = token.call(abi.encodeCall(IERC20.transferFrom, (from, to, value)));
+    28	        if (!success) {
+    29	            assembly ("memory-safe") {
+    30	                revert(add(returndata, 0x20), mload(returndata))
+    31	            }
+    32	        }
+    33	        require(returndata.length == 0 || abi.decode(returndata, (bool)), TransferFromReturnedFalse());
+    34	    }
+    35	}
+
+================================================================================
+FILE: lib/midnight/src/libraries/TickLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	int256 constant LN_ONE_PLUS_DELTA = 0.004987541511039073e18; // floor(ln(1.005) * 1e18)
+     6	uint256 constant MAX_TICK = 6744;
+     7	// Minimum representable price increment in WAD (1e-7 WAD). Tick prices are rounded to multiples of this value.
+     8	uint256 constant PRICE_ROUNDING_STEP = 1e11;
+     9	
+    10	library TickLib {
+    11	    using TickLib for uint256;
+    12	
+    13	    error PriceGreaterThanOne();
+    14	    error TickOutOfRange();
+    15	
+    16	    /// @dev Returns x / d rounded to the nearest integer with ties rounded down, without checking for overflow.
+    17	    function divHalfDownUnchecked(uint256 x, uint256 d) internal pure returns (uint256) {
+    18	        unchecked {
+    19	            return (x + (d - 1) / 2) / d;
+    20	        }
+    21	    }
+    22	
+    23	    function wExp(int256 x) internal pure returns (uint256) {
+    24	        unchecked {
+    25	            if (x < 0) {
+    26	                return 1e36 / wExp(-x);
+    27	            } else {
+    28	                int256 ln2 = 0.693147180559945309e18; // floor(ln(2) * 1e18)
+    29	                // offset is chosen such that 2 * expR(-offset) == expR(ln2 - offset - 1), so wExp is non-decreasing.
+    30	                int256 offset = 0.32261121498945987e18;
+    31	                int256 q = (x + offset) / ln2;
+    32	                // forge-lint: disable-next-item(divide-before-multiply) ack.
+    33	                int256 r = x - q * ln2;
+    34	                int256 secondTerm = r * r / (2 * 1e18);
+    35	                // forge-lint: disable-next-item(divide-before-multiply) ack.
+    36	                int256 thirdTerm = secondTerm * r / (3 * 1e18);
+    37	                int256 expR = 1e18 + r + secondTerm + thirdTerm;
+    38	                // forge-lint: disable-next-item(unsafe-typecast)
+    39	                // - q is non-negative because x is non-negative in this branch
+    40	                // - expR is positive because |r| < ln2 < 1e18 and |secondTerm| > |thirdTerm|
+    41	                return uint256(expR) << uint256(q);
+    42	            }
+    43	        }
+    44	    }
+    45	
+    46	    function tickToPrice(uint256 tick) internal pure returns (uint256) {
+    47	        require(tick <= MAX_TICK, TickOutOfRange());
+    48	        unchecked {
+    49	            // forge-lint: disable-next-item(unsafe-typecast)
+    50	            return uint256(1e36)
+    51	                    .divHalfDownUnchecked(1e18 + wExp(LN_ONE_PLUS_DELTA * (int256(MAX_TICK / 2) - int256(tick))))
+    52	                    .divHalfDownUnchecked(PRICE_ROUNDING_STEP) * PRICE_ROUNDING_STEP;
+    53	        }
+    54	    }
+    55	
+    56	    /// @dev Among the ticks that are multiples of spacing, returns the lowest one with a price higher or equal.
+    57	    /// @dev spacing should divide MAX_TICK.
+    58	    function priceToTick(uint256 price, uint256 spacing) internal pure returns (uint256) {
+    59	        require(price <= 1e18, PriceGreaterThanOne());
+    60	        uint256 low = 0;
+    61	        uint256 high = MAX_TICK;
+    62	        while (low != high) {
+    63	            unchecked {
+    64	                uint256 mid = (low + high) / 2;
+    65	                if (tickToPrice(mid) < price) low = mid + 1;
+    66	                else high = mid;
+    67	            }
+    68	        }
+    69	        // forge-lint: disable-next-item(divide-before-multiply) the rounding is the goal here.
+    70	        return (low + spacing - 1) / spacing * spacing;
+    71	    }
+    72	}
+
+================================================================================
+FILE: lib/midnight/src/libraries/UtilsLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	library UtilsLib {
+     6	    error CastOverflow();
+     7	
+     8	    /// @dev Returns min(a, b).
+     9	    function min(uint256 x, uint256 y) internal pure returns (uint256 z) {
+    10	        assembly {
+    11	            z := xor(x, mul(xor(x, y), lt(y, x)))
+    12	        }
+    13	    }
+    14	
+    15	    function zeroFloorSub(uint256 x, uint256 y) internal pure returns (uint256 z) {
+    16	        assembly {
+    17	            z := mul(gt(x, y), sub(x, y))
+    18	        }
+    19	    }
+    20	
+    21	    /// @dev Returns (x * y) / d rounded down.
+    22	    function mulDivDown(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+    23	        return (x * y) / d;
+    24	    }
+    25	
+    26	    /// @dev Returns (x * y) / d rounded up.
+    27	    function mulDivUp(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+    28	        return (x * y + (d - 1)) / d;
+    29	    }
+    30	
+    31	    function toUint128(uint256 x) internal pure returns (uint128) {
+    32	        require(x <= type(uint128).max, CastOverflow());
+    33	        // forge-lint: disable-next-item(unsafe-typecast) as x is less than type(uint128).max
+    34	        return uint128(x);
+    35	    }
+    36	
+    37	    function countBits(uint128 x) internal pure returns (uint256) {
+    38	        unchecked {
+    39	            x = x - ((x >> 1) & 0x55555555555555555555555555555555);
+    40	            x = (x & 0x33333333333333333333333333333333) + ((x >> 2) & 0x33333333333333333333333333333333);
+    41	            x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f;
+    42	            return (x * 0x01010101010101010101010101010101) >> 120;
+    43	        }
+    44	    }
+    45	
+    46	    /// @dev Assumes bitmap is not zero.
+    47	    function msb(uint128 bitmap) internal pure returns (uint256 res) {
+    48	        assembly {
+    49	            res := sub(255, clz(bitmap))
+    50	        }
+    51	    }
+    52	
+    53	    /// @dev Assumes bit is less than 128.
+    54	    function setBit(uint128 bitmap, uint256 bit) internal pure returns (uint128) {
+    55	        // forge-lint: disable-next-item(unsafe-typecast) as bit < 128
+    56	        return uint128(bitmap | (1 << bit));
+    57	    }
+    58	
+    59	    /// @dev Assumes bit is less than 128.
+    60	    function clearBit(uint128 bitmap, uint256 bit) internal pure returns (uint128) {
+    61	        // forge-lint: disable-next-item(unsafe-typecast)
+    62	        return uint128(bitmap & ~(1 << bit));
+    63	    }
+    64	
+    65	    /// @dev Sets a boolean in transient storage keyed by a (bytes32, address) pair.
+    66	    /// @dev Returns the previous value at the written slot.
+    67	    function tExchange(uint256 baseSlot, bytes32 key1, address key2, bool value) internal returns (bool previous) {
+    68	        uint256 slot = uint256(keccak256(abi.encode(key1, key2, baseSlot)));
+    69	        assembly ("memory-safe") {
+    70	            previous := tload(slot)
+    71	            tstore(slot, value)
+    72	        }
+    73	    }
+    74	
+    75	    /// @dev Gets a boolean from transient storage keyed by a (bytes32, address) pair.
+    76	    function tGet(uint256 baseSlot, bytes32 key1, address key2) internal view returns (bool value) {
+    77	        uint256 slot = uint256(keccak256(abi.encode(key1, key2, baseSlot)));
+    78	        assembly ("memory-safe") {
+    79	            value := tload(slot)
+    80	        }
+    81	    }
+    82	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/blue-buy-callback/BlueBuyCallback.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	import {IMorpho, MarketParams, Authorization, Signature} from "../../../lib/morpho-blue/src/interfaces/IMorpho.sol";
+     6	import {AUTHORIZATION_TYPEHASH, DOMAIN_TYPEHASH} from "../../../lib/morpho-blue/src/libraries/ConstantsLib.sol";
+     7	import {MarketParamsLib} from "../../../lib/morpho-blue/src/libraries/MarketParamsLib.sol";
+     8	import {MorphoBalancesLib} from "../../../lib/morpho-blue/src/libraries/periphery/MorphoBalancesLib.sol";
+     9	import {SharesMathLib} from "../../../lib/morpho-blue/src/libraries/SharesMathLib.sol";
+    10	import {Market} from "../../interfaces/IMidnight.sol";
+    11	import {CALLBACK_SUCCESS} from "../../libraries/ConstantsLib.sol";
+    12	import {UtilsLib} from "../../libraries/UtilsLib.sol";
+    13	import {SafeTransferLib} from "../../libraries/SafeTransferLib.sol";
+    14	import {IBlueBuyCallback} from "./interfaces/IBlueBuyCallback.sol";
+    15	import {IERC20Extended} from "./interfaces/IERC20Extended.sol";
+    16	import {ERC20Lib} from "../libraries/ERC20Lib.sol";
+    17	
+    18	/// @dev This contract is meant to be used as a Midnight buy offer callback in order to park funds on a Blue market while the offer waits to be taken.
+    19	/// @dev The positions on the Blue markets are acquired through supplies on behalf of this contract (permissionless).
+    20	/// @dev The OWNER can withdraw this position on Blue, for example if the offer expired.
+    21	/// @dev The OWNER can also authorize other accounts (optionally with signature), typically useful for bundle contracts.
+    22	/// @dev Inherits the token safety requirements of Midnight (see Midnight.sol).
+    23	/// @dev Anyone authorized by the owner on Midnight can pull this contract's Blue positions through a take on Midnight on behalf of OWNER.
+    24	/// @dev An account authorized on Blue to act on behalf of this contract can notably borrow on its behalf, which is not the expected use-case, but it is not explicitly prevented because it does not affect onBuy.
+    25	contract BlueBuyCallback is IBlueBuyCallback {
+    26	    using MarketParamsLib for MarketParams;
+    27	    using MorphoBalancesLib for IMorpho;
+    28	    using SharesMathLib for uint256;
+    29	
+    30	    address public immutable OWNER;
+    31	    address public immutable MIDNIGHT;
+    32	    address public immutable BLUE;
+    33	    uint256 public nonce;
+    34	
+    35	    constructor(address _owner, address _midnight, address _blue) {
+    36	        OWNER = _owner;
+    37	        MIDNIGHT = _midnight;
+    38	        BLUE = _blue;
+    39	
+    40	        IMorpho(BLUE).setAuthorization(OWNER, true);
+    41	    }
+    42	
+    43	    function setAuthorization(address authorized, bool newIsAuthorized) external {
+    44	        require(msg.sender == OWNER, NotOwner());
+    45	        if (IMorpho(BLUE).isAuthorized(address(this), authorized) != newIsAuthorized) {
+    46	            IMorpho(BLUE).setAuthorization(authorized, newIsAuthorized);
+    47	        }
+    48	    }
+    49	
+    50	    function setAuthorizationWithSig(Authorization memory authorization, Signature calldata signature) external {
+    51	        require(block.timestamp <= authorization.deadline, AuthorizationExpired());
+    52	        require(authorization.nonce == nonce++, InvalidNonce());
+    53	
+    54	        bytes32 hashStruct = keccak256(abi.encode(AUTHORIZATION_TYPEHASH, authorization));
+    55	        bytes32 domainSeparator = keccak256(abi.encode(DOMAIN_TYPEHASH, block.chainid, address(this)));
+    56	        bytes32 digest = keccak256(bytes.concat("\x19\x01", domainSeparator, hashStruct));
+    57	        // forge-lint: disable-next-item(ecrecover) malleability is ok thanks to the nonce.
+    58	        address signer = ecrecover(digest, signature.v, signature.r, signature.s);
+    59	        require(signer != address(0) && signer == authorization.authorizer && signer == OWNER, InvalidSignature());
+    60	
+    61	        emit SetAuthorizationWithSig(msg.sender, authorization.nonce);
+    62	        if (IMorpho(BLUE).isAuthorized(address(this), authorization.authorized) != authorization.isAuthorized) {
+    63	            IMorpho(BLUE).setAuthorization(authorization.authorized, authorization.isAuthorized);
+    64	        }
+    65	    }
+    66	
+    67	    /// @dev Useful to handle rewards that the callback earned through its Blue positions.
+    68	    function skim(address token) external {
+    69	        uint256 balance = IERC20Extended(token).balanceOf(address(this));
+    70	        SafeTransferLib.safeTransfer(token, OWNER, balance);
+    71	        emit Skim(msg.sender, token, balance);
+    72	    }
+    73	
+    74	    /// @dev Reverts if the owner position on the requested market is too small or if the liquidity on that market is too small.
+    75	    function onBuy(
+    76	        bytes32,
+    77	        Market memory market,
+    78	        uint256 buyerAssets,
+    79	        uint256,
+    80	        uint256,
+    81	        address buyer,
+    82	        bytes memory data
+    83	    ) external returns (bytes32) {
+    84	        require(msg.sender == MIDNIGHT, NotMidnight());
+    85	        require(buyer == OWNER, NotOwnerBuyer());
+    86	        MarketParams memory marketParams = abi.decode(data, (MarketParams));
+    87	        require(marketParams.loanToken == market.loanToken, InconsistentLoanToken());
+    88	
+    89	        if (buyerAssets > 0) IMorpho(BLUE).withdraw(marketParams, buyerAssets, 0, address(this), address(this));
+    90	        ERC20Lib.safeApprove(market.loanToken, MIDNIGHT, buyerAssets);
+    91	
+    92	        return CALLBACK_SUCCESS;
+    93	    }
+    94	
+    95	    /// @dev Max buyerAssets amount that the callback can handle.
+    96	    /// @dev Takers receive the amount to take per offer from the routing layer. But the routing layer is asynchronous/offchain, and might not be up to date on the chain's latest state. To counter this, takers can query atomically this function to cap their take.
+    97	    /// @dev Ignores some static reasons why the bound might be smaller, such as wrong loan token, wrong owner... But it is easy for the routing layer to take that into account.
+    98	    /// @dev Reverts if data is not well formed.
+    99	    /// @dev Under-estimates the real bound if the callback is the fee recipient of the blue market.
+   100	    function buyerAssetsBound(bytes32, Market memory, address, bytes memory data) external view returns (uint256) {
+   101	        MarketParams memory marketParams = abi.decode(data, (MarketParams));
+   102	
+   103	        (uint256 totalSupplyAssets, uint256 totalSupplyShares, uint256 totalBorrowAssets,) =
+   104	            IMorpho(BLUE).expectedMarketBalances(marketParams);
+   105	        uint256 supplyAssets = IMorpho(BLUE)
+   106	            .position(marketParams.id(), address(this))
+   107	            .supplyShares
+   108	            .toAssetsDown(totalSupplyAssets, totalSupplyShares);
+   109	        uint256 liquidity = totalSupplyAssets - totalBorrowAssets;
+   110	        uint256 blueBalance = IERC20Extended(marketParams.loanToken).balanceOf(BLUE);
+   111	
+   112	        return UtilsLib.min(UtilsLib.min(supplyAssets, liquidity), blueBalance);
+   113	    }
+   114	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/blue-buy-callback/BlueBuyCallbackFactory.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	import {BlueBuyCallback} from "./BlueBuyCallback.sol";
+     6	import {IBlueBuyCallbackFactory} from "./interfaces/IBlueBuyCallbackFactory.sol";
+     7	
+     8	contract BlueBuyCallbackFactory is IBlueBuyCallbackFactory {
+     9	    address public immutable MIDNIGHT;
+    10	    address public immutable BLUE;
+    11	
+    12	    mapping(address owner => mapping(bytes32 salt => address)) public callbackOf;
+    13	    mapping(address callback => bool) public isBlueBuyCallback;
+    14	
+    15	    constructor(address _midnight, address _blue) {
+    16	        MIDNIGHT = _midnight;
+    17	        BLUE = _blue;
+    18	    }
+    19	
+    20	    function createBlueBuyCallback(address owner, bytes32 salt) external returns (address) {
+    21	        address callback = callbackOf[owner][salt] != address(0)
+    22	            ? callbackOf[owner][salt]
+    23	            : address(new BlueBuyCallback{salt: salt}(owner, MIDNIGHT, BLUE));
+    24	        callbackOf[owner][salt] = callback;
+    25	        isBlueBuyCallback[callback] = true;
+    26	
+    27	        emit CreateBlueBuyCallback(msg.sender, owner, salt, callback);
+    28	        return callback;
+    29	    }
+    30	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/blue-buy-callback/interfaces/IBlueBuyCallback.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IBuyCallback, IBuyerAssetsBound} from "../../../interfaces/ICallbacks.sol";
+     6	import {Authorization, Signature} from "../../../../lib/morpho-blue/src/interfaces/IMorpho.sol";
+     7	
+     8	interface IBlueBuyCallback is IBuyCallback, IBuyerAssetsBound {
+     9	    /// ERRORS ///
+    10	    error AuthorizationExpired();
+    11	    error InconsistentLoanToken();
+    12	    error InvalidNonce();
+    13	    error InvalidSignature();
+    14	    error NotMidnight();
+    15	    error NotOwner();
+    16	    error NotOwnerBuyer();
+    17	
+    18	    /// EVENTS ///
+    19	    /// @dev To track authorization changes, listen to the SetAuthorization event emitted by Blue.
+    20	    event SetAuthorizationWithSig(address indexed caller, uint256 nonce);
+    21	    event Skim(address indexed caller, address indexed token, uint256 assets);
+    22	
+    23	    /// STORAGE GETTERS ///
+    24	    function OWNER() external view returns (address);
+    25	    function MIDNIGHT() external view returns (address);
+    26	    function BLUE() external view returns (address);
+    27	    function nonce() external view returns (uint256);
+    28	
+    29	    /// FUNCTIONS ///
+    30	    function setAuthorization(address authorized, bool newIsAuthorized) external;
+    31	    function setAuthorizationWithSig(Authorization memory authorization, Signature memory signature) external;
+    32	    function skim(address token) external;
+    33	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/blue-buy-callback/interfaces/IBlueBuyCallbackFactory.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	interface IBlueBuyCallbackFactory {
+     6	    /// EVENTS ///
+     7	    event CreateBlueBuyCallback(address indexed caller, address indexed owner, bytes32 salt, address callback);
+     8	
+     9	    /// STORAGE GETTERS ///
+    10	    function MIDNIGHT() external view returns (address);
+    11	    function BLUE() external view returns (address);
+    12	    function callbackOf(address owner, bytes32 salt) external view returns (address);
+    13	    function isBlueBuyCallback(address callback) external view returns (bool);
+    14	
+    15	    /// FUNCTIONS ///
+    16	    function createBlueBuyCallback(address owner, bytes32 salt) external returns (address);
+    17	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/blue-buy-callback/interfaces/IERC20Extended.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IERC20} from "../../../interfaces/IERC20.sol";
+     6	
+     7	interface IERC20Extended is IERC20 {
+     8	    function approve(address spender, uint256 value) external returns (bool);
+     9	    function balanceOf(address account) external view returns (uint256);
+    10	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/blue-fallback-rolling/BlueFallbackRolling.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	import {IMorpho, Id, MarketParams} from "../../../lib/morpho-blue/src/interfaces/IMorpho.sol";
+     6	import {MarketParamsLib} from "../../../lib/morpho-blue/src/libraries/MarketParamsLib.sol";
+     7	import {IMidnight, Market} from "../../interfaces/IMidnight.sol";
+     8	import {WAD} from "../../libraries/ConstantsLib.sol";
+     9	import {IdLib} from "../../libraries/IdLib.sol";
+    10	import {SafeTransferLib} from "../../libraries/SafeTransferLib.sol";
+    11	import {UtilsLib} from "../../libraries/UtilsLib.sol";
+    12	import {IBlueFallbackRolling} from "./interfaces/IBlueFallbackRolling.sol";
+    13	import {SafeApproveLib} from "../libraries/SafeApproveLib.sol";
+    14	
+    15	/// @dev Users must authorize this contract on both Midnight and Blue before their debt can be rolled.
+    16	/// @dev Users must make sure that the oracle and the LLTV of the Blue market are appropriate; otherwise, their position on Blue could be left close to liquidation.
+    17	/// @dev The rolling incentive corresponds to the share of the debt repaid on Midnight that is given as incentive equivalent to added interest on Blue.
+    18	/// @dev The rolling incentive cap at 100% is arbitrary from a technical POV.
+    19	/// @dev The source position can move before it is rolled, notably if the borrower has outstanding sell offers, in which case the destination position debt and collateral can be difficult to predict.
+    20	/// @dev Contrary to Midnight, Blue positions can be liquidated because of interest accrual, which should be taken into account when deciding/approving the rolling configuration.
+    21	/// @dev Partial rolls leaving the Midnight position unhealthy fail.
+    22	/// @dev Nothing prevents rollers from leaving a small amount of debt on Midnight that would be unprofitable to roll.
+    23	/// @dev Inherits the token safety requirements of Midnight and Blue.
+    24	contract BlueFallbackRolling is IBlueFallbackRolling {
+    25	    using MarketParamsLib for MarketParams;
+    26	    using UtilsLib for uint128;
+    27	
+    28	    address public immutable override MIDNIGHT;
+    29	    address public immutable override BLUE;
+    30	
+    31	    mapping(address user => mapping(bytes32 configId => bool)) public override isConfig;
+    32	
+    33	    constructor(address _midnight, address _blue) {
+    34	        MIDNIGHT = _midnight;
+    35	        BLUE = _blue;
+    36	    }
+    37	
+    38	    /// @dev The caller must be user or an address authorized for user on Midnight.
+    39	    function setConfig(
+    40	        address user,
+    41	        bytes32 midnightId,
+    42	        bytes32 blueId,
+    43	        uint256 start,
+    44	        uint256 end,
+    45	        uint256 incentiveAtStart,
+    46	        uint256 incentiveAtEnd,
+    47	        uint256 minRollableAssets,
+    48	        bool enabled
+    49	    ) external override {
+    50	        require(msg.sender == user || IMidnight(MIDNIGHT).isAuthorized(user, msg.sender), Unauthorized());
+    51	        require(start < end, EndNotAfterStart());
+    52	        require(incentiveAtEnd <= WAD, IncentiveTooHigh());
+    53	        require(incentiveAtEnd >= incentiveAtStart, DecreasingIncentive());
+    54	
+    55	        bytes32 configId =
+    56	            keccak256(abi.encode(midnightId, blueId, start, end, incentiveAtStart, incentiveAtEnd, minRollableAssets));
+    57	        isConfig[user][configId] = enabled;
+    58	
+    59	        emit SetConfig(
+    60	            msg.sender,
+    61	            user,
+    62	            midnightId,
+    63	            blueId,
+    64	            start,
+    65	            end,
+    66	            incentiveAtStart,
+    67	            incentiveAtEnd,
+    68	            minRollableAssets,
+    69	            enabled
+    70	        );
+    71	    }
+    72	
+    73	    /// @dev A roll cannot be performed from inside a take's callback on the position, which prevents manipulating the collateral amount that is moved.
+    74	    function roll(
+    75	        Market memory midnightMarket,
+    76	        MarketParams memory blueMarketParams,
+    77	        address user,
+    78	        uint256 start,
+    79	        uint256 end,
+    80	        uint256 incentiveAtStart,
+    81	        uint256 incentiveAtEnd,
+    82	        uint256 minRollableAssets,
+    83	        uint256 assets
+    84	    ) external override {
+    85	        bytes32 midnightId = IdLib.toId(midnightMarket);
+    86	        bytes32 blueId = Id.unwrap(blueMarketParams.id());
+    87	        bytes32 configId =
+    88	            keccak256(abi.encode(midnightId, blueId, start, end, incentiveAtStart, incentiveAtEnd, minRollableAssets));
+    89	        require(isConfig[user][configId], NotConfigured());
+    90	        require(block.timestamp >= start, NotStarted());
+    91	        require(block.timestamp <= end, Ended());
+    92	        require(!IMidnight(MIDNIGHT).liquidationLocked(midnightId, user), LiquidationLocked());
+    93	        uint128 collateralBitmap = IMidnight(MIDNIGHT).collateralBitmap(midnightId, user);
+    94	        require(UtilsLib.countBits(collateralBitmap) == 1, IncorrectActivatedCollateral());
+    95	        uint256 collateralIndex = UtilsLib.msb(collateralBitmap);
+    96	        require(
+    97	            blueMarketParams.collateralToken == midnightMarket.collateralParams[collateralIndex].token,
+    98	            InconsistentCollateralToken()
+    99	        );
+   100	        require(blueMarketParams.loanToken == midnightMarket.loanToken, InconsistentLoanToken());
+   101	
+   102	        uint256 debtAssets = IMidnight(MIDNIGHT).debt(midnightId, user);
+   103	        require(assets >= minRollableAssets || assets == debtAssets, RolledAssetsTooLow());
+   104	
+   105	        // collateralAssets is rounded down, so the share of the collateral leaving the Midnight position can be less than the share of debt being rolled, at the expense of the resulting Blue position.
+   106	        // minRollableAssets mitigates this by limiting how many times the rounding can be applied.
+   107	        uint256 collateralAssets =
+   108	            IMidnight(MIDNIGHT).collateral(midnightId, user, collateralIndex).mulDivDown(assets, debtAssets);
+   109	        // Round against the roller.
+   110	        uint256 incentive = incentiveAtStart
+   111	            + UtilsLib.mulDivDown(incentiveAtEnd - incentiveAtStart, block.timestamp - start, end - start);
+   112	        uint256 incentiveAssets = UtilsLib.mulDivDown(assets, incentive, WAD);
+   113	
+   114	        emit Roll(msg.sender, user, midnightId, blueId, configId, assets, collateralAssets, incentiveAssets);
+   115	
+   116	        bytes memory data = abi.encode(midnightMarket, blueMarketParams, collateralIndex, assets, incentiveAssets, user);
+   117	        IMorpho(BLUE).supplyCollateral(blueMarketParams, collateralAssets, user, data);
+   118	        if (incentiveAssets > 0) SafeTransferLib.safeTransfer(midnightMarket.loanToken, msg.sender, incentiveAssets);
+   119	    }
+   120	
+   121	    function onMorphoSupplyCollateral(uint256 collateralAssets, bytes calldata data) external {
+   122	        require(msg.sender == BLUE, NotBlue());
+   123	
+   124	        (
+   125	            Market memory midnightMarket,
+   126	            MarketParams memory blueMarketParams,
+   127	            uint256 collateralIndex,
+   128	            uint256 assets,
+   129	            uint256 incentiveAssets,
+   130	            address user
+   131	        ) = abi.decode(data, (Market, MarketParams, uint256, uint256, uint256, address));
+   132	
+   133	        // Borrowing on Blue introduces a rounding against the borrower because of share accounting. minRollableAssets limits how many times the rounding can be applied.
+   134	        IMorpho(BLUE).borrow(blueMarketParams, assets + incentiveAssets, 0, user, address(this));
+   135	        SafeApproveLib.forceApproveMax(midnightMarket.loanToken, MIDNIGHT);
+   136	        IMidnight(MIDNIGHT).repay(midnightMarket, assets, user, address(0), hex"");
+   137	        IMidnight(MIDNIGHT).withdrawCollateral(midnightMarket, collateralIndex, collateralAssets, user, address(this));
+   138	        SafeApproveLib.forceApproveMax(blueMarketParams.collateralToken, BLUE);
+   139	    }
+   140	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/blue-fallback-rolling/interfaces/IBlueFallbackRolling.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IMorphoSupplyCollateralCallback} from "../../../../lib/morpho-blue/src/interfaces/IMorphoCallbacks.sol";
+     6	import {MarketParams} from "../../../../lib/morpho-blue/src/interfaces/IMorpho.sol";
+     7	import {Market} from "../../../interfaces/IMidnight.sol";
+     8	
+     9	interface IBlueFallbackRolling is IMorphoSupplyCollateralCallback {
+    10	    /// ERRORS ///
+    11	    error DecreasingIncentive();
+    12	    error Ended();
+    13	    error EndNotAfterStart();
+    14	    error IncentiveTooHigh();
+    15	    error IncorrectActivatedCollateral();
+    16	    error InconsistentCollateralToken();
+    17	    error InconsistentLoanToken();
+    18	    error LiquidationLocked();
+    19	    error NotBlue();
+    20	    error NotConfigured();
+    21	    error NotStarted();
+    22	    error RolledAssetsTooLow();
+    23	    error Unauthorized();
+    24	
+    25	    // forgefmt: disable-start
+    26	    /// EVENTS ///
+    27	    event SetConfig(address caller, address indexed user, bytes32 indexed midnightId, bytes32 indexed blueId, uint256 start, uint256 end, uint256 incentiveAtStart, uint256 incentiveAtEnd, uint256 minRollableAssets, bool enabled);
+    28	    event Roll(address caller, address indexed user, bytes32 indexed midnightId, bytes32 indexed blueId, bytes32 configId, uint256 debtAssets, uint256 collateralAssets, uint256 incentiveAssets);
+    29	
+    30	    /// STORAGE GETTERS ///
+    31	    function MIDNIGHT() external view returns (address);
+    32	    function BLUE() external view returns (address);
+    33	    function isConfig(address user, bytes32 configId) external view returns (bool);
+    34	
+    35	    /// FUNCTIONS ///
+    36	    function setConfig(address user, bytes32 midnightId, bytes32 blueId, uint256 start, uint256 end, uint256 incentiveAtStart, uint256 incentiveAtEnd, uint256 minRollableAssets, bool enabled) external;
+    37	    function roll(Market memory midnightMarket, MarketParams memory blueMarketParams, address user, uint256 start, uint256 end, uint256 incentiveAtStart, uint256 incentiveAtEnd, uint256 minRollableAssets, uint256 assets) external;
+    38	    // forgefmt: disable-end
+    39	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/ecrecover-authorizer/EcrecoverAuthorizer.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	import {IMidnight} from "../../interfaces/IMidnight.sol";
+     6	import {
+     7	    IEcrecoverAuthorizer,
+     8	    Authorization,
+     9	    Signature,
+    10	    AUTHORIZATION_TYPEHASH,
+    11	    EIP712_DOMAIN_TYPEHASH
+    12	} from "./interfaces/IEcrecoverAuthorizer.sol";
+    13	
+    14	/// @dev Helper contract to authorize on Midnight with a signature.
+    15	/// @dev This contract must be authorized on Midnight.
+    16	/// @dev If block.chainid changes (hard fork), the EIP-712 domain separator changes and previously signed authorizations are no longer valid.
+    17	contract EcrecoverAuthorizer is IEcrecoverAuthorizer {
+    18	    address public immutable MIDNIGHT;
+    19	    mapping(address => uint256) public nonce;
+    20	
+    21	    constructor(address _midnight) {
+    22	        MIDNIGHT = _midnight;
+    23	    }
+    24	
+    25	    function setIsAuthorized(Authorization memory authorization, Signature calldata signature) external {
+    26	        require(block.timestamp <= authorization.deadline, Expired());
+    27	        require(authorization.nonce == nonce[authorization.authorizer]++, InvalidNonce());
+    28	
+    29	        bytes32 hashStruct = keccak256(abi.encode(AUTHORIZATION_TYPEHASH, authorization));
+    30	        bytes32 domainSeparator = keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(this)));
+    31	        bytes32 digest = keccak256(bytes.concat("\x19\x01", domainSeparator, hashStruct));
+    32	        // forge-lint: disable-next-item(ecrecover) malleability is ok thanks to the nonce.
+    33	        address signer = ecrecover(digest, signature.v, signature.r, signature.s);
+    34	        require(signer != address(0), InvalidSignature());
+    35	        require(
+    36	            signer == authorization.authorizer || IMidnight(MIDNIGHT).isAuthorized(authorization.authorizer, signer),
+    37	            Unauthorized()
+    38	        );
+    39	
+    40	        emit SetIsAuthorized(
+    41	            msg.sender,
+    42	            authorization.authorizer,
+    43	            authorization.authorized,
+    44	            authorization.isAuthorized,
+    45	            authorization.nonce,
+    46	            signer
+    47	        );
+    48	
+    49	        IMidnight(MIDNIGHT)
+    50	            .setIsAuthorized(authorization.authorized, authorization.isAuthorized, authorization.authorizer);
+    51	    }
+    52	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/ecrecover-authorizer/interfaces/IEcrecoverAuthorizer.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	struct Signature {
+     6	    uint8 v;
+     7	    bytes32 r;
+     8	    bytes32 s;
+     9	}
+    10	
+    11	struct Authorization {
+    12	    address authorizer;
+    13	    address authorized;
+    14	    bool isAuthorized;
+    15	    uint256 nonce;
+    16	    uint256 deadline;
+    17	}
+    18	
+    19	/// @dev keccak256("Authorization(address authorizer,address authorized,bool isAuthorized,uint256 nonce,uint256 deadline)").
+    20	bytes32 constant AUTHORIZATION_TYPEHASH = 0x81d0284fb0e2cde18d0553b06189d6f7613c96a01bb5b5e7828eade6a0dcac91;
+    21	
+    22	/// @dev keccak256("EIP712Domain(uint256 chainId,address verifyingContract)").
+    23	bytes32 constant EIP712_DOMAIN_TYPEHASH = 0x47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218;
+    24	
+    25	interface IEcrecoverAuthorizer {
+    26	    /// ERRORS ///
+    27	    error Expired();
+    28	    error InvalidNonce();
+    29	    error InvalidSignature();
+    30	    error Unauthorized();
+    31	
+    32	    /// EVENTS ///
+    33	    event SetIsAuthorized(
+    34	        address indexed caller,
+    35	        address indexed authorizer,
+    36	        address indexed authorized,
+    37	        bool isAuthorized,
+    38	        uint256 nonce,
+    39	        address signer
+    40	    );
+    41	
+    42	    /// STORAGE GETTERS ///
+    43	    function MIDNIGHT() external view returns (address);
+    44	    function nonce(address authorizer) external view returns (uint256);
+    45	
+    46	    /// FUNCTIONS ///
+    47	    function setIsAuthorized(Authorization memory authorization, Signature memory signature) external;
+    48	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/libraries/ConsumableUnitsLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {IMidnight, Offer} from "../../interfaces/IMidnight.sol";
+     6	import {UtilsLib} from "../../libraries/UtilsLib.sol";
+     7	import {TakeAmountsLib} from "./TakeAmountsLib.sol";
+     8	
+     9	library ConsumableUnitsLib {
+    10	    using UtilsLib for uint128;
+    11	
+    12	    /// @dev Returns a number of units such that it fully consumes the offer.
+    13	    /// @dev Assumes that `id` matches `offer.market`.
+    14	    function consumableUnits(address midnight, bytes32 id, Offer memory offer) internal view returns (uint256) {
+    15	        uint256 consumed = IMidnight(midnight).consumed(offer.maker, offer.group);
+    16	        if (offer.maxUnits > 0) {
+    17	            return offer.maxUnits.zeroFloorSub(consumed);
+    18	        } else if (offer.buy) {
+    19	            return TakeAmountsLib.buyerAssetsToUnits(midnight, id, offer, offer.maxAssets.zeroFloorSub(consumed));
+    20	        } else {
+    21	            return TakeAmountsLib.sellerAssetsToUnits(midnight, id, offer, offer.maxAssets.zeroFloorSub(consumed));
+    22	        }
+    23	    }
+    24	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/libraries/ERC20Lib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {IERC20Extended} from "../blue-buy-callback/interfaces/IERC20Extended.sol";
+     6	
+     7	library ERC20Lib {
+     8	    error ApproveReturnedFalse();
+     9	
+    10	    /// @dev Not checking the code size, so should be checked elsewhere (typically Midnight checks it on transfers).
+    11	    function safeApprove(address token, address spender, uint256 value) internal {
+    12	        (bool success, bytes memory returndata) = token.call(abi.encodeCall(IERC20Extended.approve, (spender, value)));
+    13	        if (!success) {
+    14	            assembly ("memory-safe") {
+    15	                revert(add(returndata, 0x20), mload(returndata))
+    16	            }
+    17	        }
+    18	        require(returndata.length == 0 || abi.decode(returndata, (bool)), ApproveReturnedFalse());
+    19	    }
+    20	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/libraries/SafeApproveLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	interface IERC20Approve {
+     6	    function allowance(address owner, address spender) external view returns (uint256);
+     7	    function approve(address spender, uint256 value) external returns (bool);
+     8	}
+     9	
+    10	library SafeApproveLib {
+    11	    error ApproveReturnedFalse();
+    12	
+    13	    /// @dev Skips the approval when the current allowance is already at least 2^95 - 1.
+    14	    /// @dev Resets to 0 before re-approving to support USDT-like tokens.
+    15	    function forceApproveMax(address token, address spender) internal {
+    16	        if (IERC20Approve(token).allowance(address(this), spender) >= type(uint96).max / 2) return;
+    17	        safeApprove(token, spender, 0);
+    18	        safeApprove(token, spender, type(uint256).max);
+    19	    }
+    20	
+    21	    function safeApprove(address token, address spender, uint256 value) internal {
+    22	        (bool success, bytes memory returndata) = token.call(abi.encodeCall(IERC20Approve.approve, (spender, value)));
+    23	        if (!success) {
+    24	            assembly ("memory-safe") {
+    25	                revert(add(returndata, 0x20), mload(returndata))
+    26	            }
+    27	        }
+    28	        require(returndata.length == 0 || abi.decode(returndata, (bool)), ApproveReturnedFalse());
+    29	    }
+    30	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/libraries/TakeAmountsLib.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {IMidnight, Offer} from "../../interfaces/IMidnight.sol";
+     6	import {UtilsLib} from "../../libraries/UtilsLib.sol";
+     7	import {TickLib} from "../../libraries/TickLib.sol";
+     8	import {WAD} from "../../libraries/ConstantsLib.sol";
+     9	
+    10	library TakeAmountsLib {
+    11	    using UtilsLib for uint256;
+    12	
+    13	    /// @dev Forward: buyerAssets = offer.buy ? units.mulDivDown(buyerPrice, WAD) : units.mulDivUp(buyerPrice, WAD).
+    14	    /// @dev Assumes that id and offer.market match.
+    15	    /// @dev Reverts if buyerPrice > WAD, because not all buyerAssets are reachable then.
+    16	    /// @dev Reverts if offerPrice < settlementFee in case of a buy offer (midnight reverts too).
+    17	    /// @dev Returns units (not necessarily the smallest/biggest) for which take yields exactly targetBuyerAssets.
+    18	    function buyerAssetsToUnits(address midnight, bytes32 id, Offer memory offer, uint256 targetBuyerAssets)
+    19	        internal
+    20	        view
+    21	        returns (uint256)
+    22	    {
+    23	        uint256 offerPrice = TickLib.tickToPrice(offer.tick);
+    24	        uint256 settlementFee =
+    25	            IMidnight(midnight).settlementFee(id, UtilsLib.zeroFloorSub(offer.market.maturity, block.timestamp));
+    26	        // Mirrors Midnight's computation to revert if offerPrice < settlementFee in case of a buy offer.
+    27	        uint256 sellerPrice = offer.buy ? offerPrice - settlementFee : offerPrice;
+    28	        uint256 buyerPrice = sellerPrice + settlementFee;
+    29	        require(buyerPrice <= WAD, TickLib.PriceGreaterThanOne());
+    30	        return offer.buy ? targetBuyerAssets.mulDivUp(WAD, buyerPrice) : targetBuyerAssets.mulDivDown(WAD, buyerPrice);
+    31	    }
+    32	
+    33	    /// @dev Forward: sellerAssets = offer.buy ? units.mulDivDown(sellerPrice, WAD) : units.mulDivUp(sellerPrice, WAD).
+    34	    /// @dev Assumes that id and offer.market match.
+    35	    /// @dev Reverts if offerPrice < settlementFee in case of a buy offer (midnight reverts too).
+    36	    /// @dev Returns units (not necessarily the smallest/biggest) for which take yields exactly targetSellerAssets.
+    37	    function sellerAssetsToUnits(address midnight, bytes32 id, Offer memory offer, uint256 targetSellerAssets)
+    38	        internal
+    39	        view
+    40	        returns (uint256)
+    41	    {
+    42	        uint256 offerPrice = TickLib.tickToPrice(offer.tick);
+    43	        uint256 settlementFee =
+    44	            IMidnight(midnight).settlementFee(id, UtilsLib.zeroFloorSub(offer.market.maturity, block.timestamp));
+    45	        uint256 sellerPrice = offer.buy ? offerPrice - settlementFee : offerPrice;
+    46	        return
+    47	            offer.buy ? targetSellerAssets.mulDivUp(WAD, sellerPrice) : targetSellerAssets.mulDivDown(WAD, sellerPrice);
+    48	    }
+    49	}
+
+================================================================================
+FILE: lib/midnight/src/periphery/log/Log.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	uint256 constant MAX_DATA_LENGTH = 1_000_000;
+     6	
+     7	// forge-lint: disable-next-item(locked-ether) the contract is not meant to receive value.
+     8	contract Log {
+     9	    event Data(bytes data);
+    10	
+    11	    error DataTooLong();
+    12	
+    13	    /// @notice Logs the calldata.
+    14	    /// @dev Payable to reduce gas cost.
+    15	    fallback() external payable {
+    16	        require(msg.data.length <= MAX_DATA_LENGTH, DataTooLong());
+    17	        emit Data(msg.data);
+    18	    }
+    19	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/EcrecoverRatifier.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	import {IEcrecoverRatifier, Signature, EIP712_DOMAIN_TYPEHASH} from "./interfaces/IEcrecoverRatifier.sol";
+     6	import {IMidnight, Offer} from "../interfaces/IMidnight.sol";
+     7	import {CALLBACK_SUCCESS} from "../libraries/ConstantsLib.sol";
+     8	import {HashLib} from "./libraries/HashLib.sol";
+     9	
+    10	/// @dev If block.chainid changes (hard fork), the EIP-712 domain separator changes and previously signed offers are no longer valid.
+    11	/// @dev This ratifier checks that the offer has been signed by an authorized address in a Merkle tree of offers. To that end, it expects the ratifier data to contain the signature, the root of the tree, the leaf index of the offer, and the proof of the offer in the tree.
+    12	/// @dev The root should correspond to the root of the offer tree, which is a Merkle tree of offers.
+    13	/// @dev The leaf index determines each sibling's left/right position.
+    14	/// @dev Hashing offers as in EIP-712, which allows clear signing of the tree, credits to Seaport for this mechanism.
+    15	/// @dev This ratifier must only be used with the Midnight instance at MIDNIGHT.
+    16	contract EcrecoverRatifier is IEcrecoverRatifier {
+    17	    address public immutable MIDNIGHT;
+    18	
+    19	    mapping(address maker => mapping(bytes32 root => bool)) public isRootCanceled;
+    20	
+    21	    constructor(address _midnight) {
+    22	        MIDNIGHT = _midnight;
+    23	    }
+    24	
+    25	    /// @dev All offers in a tree are expected to share the same maker and ratifier. Otherwise all offers in a tree might not be cancelled by a single call to this function.
+    26	    function cancelRoot(address maker, bytes32 root) external {
+    27	        require(maker == msg.sender || IMidnight(MIDNIGHT).isAuthorized(maker, msg.sender), Unauthorized());
+    28	        isRootCanceled[maker][root] = true;
+    29	        emit CancelRoot(msg.sender, maker, root);
+    30	    }
+    31	
+    32	    function isRatified(Offer memory offer, bytes memory ratifierData, address) external view returns (bytes32) {
+    33	        (Signature memory sig, bytes32 root, uint256 leafIndex, bytes32[] memory proof) =
+    34	            abi.decode(ratifierData, (Signature, bytes32, uint256, bytes32[]));
+    35	        require(!isRootCanceled[offer.maker][root], RootCanceled());
+    36	        require(HashLib.isLeaf(root, HashLib.hashOffer(offer), leafIndex, proof), InvalidProof());
+    37	        bytes32 structHash = keccak256(abi.encode(HashLib.offerTreeTypeHash(proof.length), root));
+    38	        bytes32 domainSeparator = keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(this)));
+    39	        bytes32 digest = keccak256(bytes.concat("\x19\x01", domainSeparator, structHash));
+    40	        // forge-lint: disable-next-item(ecrecover) malleability is ok because the signature is meant to be replayable.
+    41	        address _signer = ecrecover(digest, sig.v, sig.r, sig.s);
+    42	        require(_signer != address(0), InvalidSignature());
+    43	        require(_signer == offer.maker || IMidnight(MIDNIGHT).isAuthorized(offer.maker, _signer), Unauthorized());
+    44	        return CALLBACK_SUCCESS;
+    45	    }
+    46	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/PriceRatifierV1.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	import {IPriceRatifierV1, Ratification, EIP712_DOMAIN_TYPEHASH} from "./interfaces/IPriceRatifierV1.sol";
+     6	import {SET_IS_ROOT_RATIFIED_SUCCESS} from "./interfaces/IRatifiersV1Common.sol";
+     7	import {IMidnight, Offer} from "../interfaces/IMidnight.sol";
+     8	import {CALLBACK_SUCCESS} from "../libraries/ConstantsLib.sol";
+     9	import {HashLib} from "./libraries/HashLib.sol";
+    10	
+    11	/// @dev This ratifier checks that an authorized address has ratified the root of a Merkle tree of offers, and that the offer is a leaf in that tree.
+    12	/// @dev The ratifier data must contain the root, the leaf index, the Merkle proof and the offer's allowed taker (or address(0)).
+    13	/// @dev The leaf index determines each sibling's left/right position during Merkle proof verification.
+    14	/// @dev A root can also be ratified with a signature.
+    15	/// @dev The nonce is per (maker, root) and shared by all the maker's authorized signers, instead of being per signer, so that a ratification stays within a single storage slot.
+    16	/// @dev Hashing offers as in EIP-712, which allows clear signing of the tree in setIsRootRatifiedWithSig, credits to Seaport for this mechanism.
+    17	/// @dev If block.chainid changes (hard fork), the EIP-712 domain separator changes and previously signed ratifications are no longer valid.
+    18	/// @dev This ratifier must only be used with the Midnight instance at MIDNIGHT.
+    19	/// @dev All offers in a tree are expected to share the same maker and ratifier. Otherwise all offers in a tree might not be ratified or unratified by a single call to either root setter.
+    20	contract PriceRatifierV1 is IPriceRatifierV1 {
+    21	    address public immutable MIDNIGHT;
+    22	
+    23	    mapping(address maker => mapping(bytes32 root => Ratification)) public ratification;
+    24	
+    25	    constructor(address _midnight) {
+    26	        MIDNIGHT = _midnight;
+    27	    }
+    28	
+    29	    function isRootRatified(address maker, bytes32 root) external view returns (bool) {
+    30	        return ratification[maker][root].isRootRatified;
+    31	    }
+    32	
+    33	    function rootNonce(address maker, bytes32 root) external view returns (uint128) {
+    34	        return ratification[maker][root].rootNonce;
+    35	    }
+    36	
+    37	    function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified) external returns (bytes32) {
+    38	        require(maker == msg.sender || IMidnight(MIDNIGHT).isAuthorized(maker, msg.sender), Unauthorized());
+    39	        ratification[maker][root].isRootRatified = newIsRootRatified;
+    40	        emit SetIsRootRatified(msg.sender, maker, root, newIsRootRatified);
+    41	        return SET_IS_ROOT_RATIFIED_SUCCESS;
+    42	    }
+    43	
+    44	    /// @dev Permissioned to not let people extract the signature of a batch and start taking before or take even though the batch reverted. Both the caller and the signer are subject to the same authorization as setIsRootRatified.
+    45	    function setIsRootRatifiedWithSig(
+    46	        address maker,
+    47	        bytes32 root,
+    48	        uint256 height,
+    49	        bool newIsRootRatified,
+    50	        uint128 nonce,
+    51	        uint256 deadline,
+    52	        uint8 v,
+    53	        bytes32 r,
+    54	        bytes32 s
+    55	    ) external returns (bytes32) {
+    56	        require(maker == msg.sender || IMidnight(MIDNIGHT).isAuthorized(maker, msg.sender), Unauthorized());
+    57	        require(deadline >= block.timestamp, DeadlineExpired());
+    58	        bytes32 hashStruct = keccak256(
+    59	            abi.encode(
+    60	                HashLib.priceRatifierV1OfferTreeTypeHash(height), maker, root, newIsRootRatified, nonce, deadline
+    61	            )
+    62	        );
+    63	        bytes32 digest = keccak256(bytes.concat("\x19\x01", DOMAIN_SEPARATOR(), hashStruct));
+    64	        // forge-lint: disable-next-item(ecrecover) malleability is ok thanks to the nonce.
+    65	        address _signer = ecrecover(digest, v, r, s);
+    66	        require(_signer != address(0), InvalidSignature());
+    67	        require(_signer == maker || IMidnight(MIDNIGHT).isAuthorized(maker, _signer), Unauthorized());
+    68	        Ratification memory _ratification = ratification[maker][root];
+    69	        if (nonce == _ratification.rootNonce) {
+    70	            ratification[maker][root] = Ratification({isRootRatified: newIsRootRatified, rootNonce: nonce + 1});
+    71	        } else {
+    72	            require(nonce < _ratification.rootNonce, InvalidNonce());
+    73	            require(_ratification.isRootRatified == newIsRootRatified, RatifiedStatusChanged());
+    74	        }
+    75	        emit SetIsRootRatifiedWithSig(
+    76	            msg.sender, _signer, maker, root, height, newIsRootRatified, nonce, _ratification.rootNonce
+    77	        );
+    78	        return SET_IS_ROOT_RATIFIED_SUCCESS;
+    79	    }
+    80	
+    81	    /// forge-lint: disable-next-item(mixed-case-function)
+    82	    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+    83	        return keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(this)));
+    84	    }
+    85	
+    86	    function isRatified(Offer memory offer, bytes memory ratifierData, address taker) external view returns (bytes32) {
+    87	        (bytes32 root, uint256 leafIndex, bytes32[] memory proof, address allowedTaker) =
+    88	            abi.decode(ratifierData, (bytes32, uint256, bytes32[], address));
+    89	        require(allowedTaker == address(0) || taker == allowedTaker, UnauthorizedTaker());
+    90	        require(
+    91	            HashLib.isLeaf(root, HashLib.hashPriceRatifierV1Offer(offer, allowedTaker), leafIndex, proof),
+    92	            InvalidProof()
+    93	        );
+    94	        require(ratification[offer.maker][root].isRootRatified, NotRatified());
+    95	        return CALLBACK_SUCCESS;
+    96	    }
+    97	}
+
+================================================================================
+FILE: lib/midnight/src/ratifiers/RateRatifierV1.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	import {IRateRatifierV1, Ratification, EIP712_DOMAIN_TYPEHASH} from "./interfaces/IRateRatifierV1.sol";
+     6	import {SET_IS_ROOT_RATIFIED_SUCCESS} from "./interfaces/IRatifiersV1Common.sol";
+     7	import {IMidnight, Offer} from "../interfaces/IMidnight.sol";
+     8	import {CALLBACK_SUCCESS, WAD} from "../libraries/ConstantsLib.sol";
+     9	import {TickLib} from "../libraries/TickLib.sol";
+    10	import {UtilsLib} from "../libraries/UtilsLib.sol";
+    11	import {HashLib} from "./libraries/HashLib.sol";
+    12	
+    13	/// @dev This ratifier checks that an authorized address has ratified the root of a Merkle tree of rate offers, and that the offer is a leaf in that tree.
+    14	/// @dev The ratifier data must contain the root, the leaf index, the Merkle proof and the offer's rate and allowed taker (or address(0)).
+    15	/// @dev The leaf index determines each sibling's left/right position during Merkle proof verification.
+    16	/// @dev The maker sets a rate instead of a fixed price. It is a WAD-scaled per-second rate. When isRatified is called, the rate is converted to a price limit using the remaining time to maturity.
+    17	/// @dev The rate is quoted as simple interest using the money market quoting method. It does not account for compounding or continuous fees.
+    18	/// @dev A root can also be ratified with a signature.
+    19	/// @dev The nonce is per (maker, root) and shared by all the maker's authorized signers, instead of being per signer, so that a ratification stays within a single storage slot.
+    20	/// @dev Hashing offers as in EIP-712, which allows clear signing of the tree in setIsRootRatifiedWithSig, credits to Seaport for this mechanism.
+    21	/// @dev If block.chainid changes (hard fork), the EIP-712 domain separator changes and previously signed ratifications are no longer valid.
+    22	/// @dev This ratifier must only be used with the Midnight instance at MIDNIGHT.
+    23	/// @dev All offers in a tree are expected to share the same maker and ratifier. Otherwise all offers in a tree might not be ratified or unratified by a single call to either root setter.
+    24	contract RateRatifierV1 is IRateRatifierV1 {
+    25	    using UtilsLib for uint256;
+    26	
+    27	    address public immutable MIDNIGHT;
+    28	
+    29	    mapping(address maker => mapping(bytes32 root => Ratification)) public ratification;
+    30	
+    31	    constructor(address _midnight) {
+    32	        MIDNIGHT = _midnight;
+    33	    }
+    34	
+    35	    function isRootRatified(address maker, bytes32 root) external view returns (bool) {
+    36	        return ratification[maker][root].isRootRatified;
+    37	    }
+    38	
+    39	    function rootNonce(address maker, bytes32 root) external view returns (uint128) {
+    40	        return ratification[maker][root].rootNonce;
+    41	    }
+    42	
+    43	    function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified) external returns (bytes32) {
+    44	        require(maker == msg.sender || IMidnight(MIDNIGHT).isAuthorized(maker, msg.sender), Unauthorized());
+    45	        ratification[maker][root].isRootRatified = newIsRootRatified;
+    46	        emit SetIsRootRatified(msg.sender, maker, root, newIsRootRatified);
+    47	        return SET_IS_ROOT_RATIFIED_SUCCESS;
+    48	    }

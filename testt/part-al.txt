@@ -1,0 +1,1500 @@
+   195	            address(subGate), abi.encodeCall(IEnterSubGate.creditIncreaseAllowed, (depositor)), "gate reverted"
+   196	        );
+   197	        vm.expectRevert(bytes("gate reverted"));
+   198	        wrapper.canIncreaseCredit(depositor);
+   199	    }
+   200	
+   201	    function testDebtForwarded(address account, bool allowed) public {
+   202	        vm.prank(adapter);
+   203	        wrapper.admit(account, address(adapterFactory));
+   204	        subGate.setIsWhitelisted(false, account, allowed);
+   205	        subGate.setIsWhitelisted(true, account, !allowed);
+   206	        vm.expectCall(address(subGate), abi.encodeCall(IEnterSubGate.debtIncreaseAllowed, (account)));
+   207	        assertEq(wrapper.canIncreaseDebt(account), allowed);
+   208	    }
+   209	
+   210	    function testDebtBubblesSubGateRevert() public {
+   211	        vm.prank(adapter);
+   212	        wrapper.admit(depositor, address(adapterFactory));
+   213	        vm.mockCallRevert(
+   214	            address(subGate), abi.encodeCall(IEnterSubGate.debtIncreaseAllowed, (depositor)), "gate reverted"
+   215	        );
+   216	        vm.expectRevert(bytes("gate reverted"));
+   217	        wrapper.canIncreaseDebt(depositor);
+   218	    }
+   219	
+   220	    function testSharedSubGateSharesWhitelist() public {
+   221	        IKRCompatibleEnterGate otherWrapper = new IKRCompatibleEnterGate(address(subGate), true);
+   222	        subGate.setIsWhitelisted(true, depositor, true);
+   223	        subGate.setIsWhitelisted(false, recipient, true);
+   224	        assertTrue(wrapper.canIncreaseCredit(depositor));
+   225	        assertTrue(otherWrapper.canIncreaseCredit(depositor));
+   226	        assertFalse(wrapper.canIncreaseDebt(depositor));
+   227	        assertFalse(otherWrapper.canIncreaseDebt(depositor));
+   228	        assertTrue(wrapper.canIncreaseDebt(recipient));
+   229	        assertTrue(otherWrapper.canIncreaseDebt(recipient));
+   230	    }
+   231	
+   232	    function testSharedSubGateKeepsAdmissionsAndFactoriesSeparate() public {
+   233	        IKRCompatibleEnterGate otherWrapper = new IKRCompatibleEnterGate(address(subGate), true);
+   234	        assertFalse(otherWrapper.admitterFactory(address(adapterFactory)));
+   235	        vm.expectRevert(IIKRCompatibleEnterGate.Unauthorized.selector);
+   236	        vm.prank(adapter);
+   237	        otherWrapper.admit(depositor, address(adapterFactory));
+   238	
+   239	        vm.prank(adapter);
+   240	        wrapper.admit(depositor, address(adapterFactory));
+   241	        assertTrue(wrapper.canIncreaseCredit(depositor));
+   242	        assertFalse(otherWrapper.canIncreaseCredit(depositor));
+   243	
+   244	        vm.prank(creditRoleSetter);
+   245	        otherWrapper.addAdmitterFactory(address(adapterFactory));
+   246	        vm.prank(adapter);
+   247	        otherWrapper.admit(recipient, address(adapterFactory));
+   248	        assertTrue(wrapper.canIncreaseCredit(depositor));
+   249	        assertFalse(wrapper.canIncreaseCredit(recipient));
+   250	        assertFalse(otherWrapper.canIncreaseCredit(depositor));
+   251	        assertTrue(otherWrapper.canIncreaseCredit(recipient));
+   252	
+   253	        wrapper.unadmit();
+   254	        assertFalse(wrapper.canIncreaseCredit(depositor));
+   255	        assertTrue(otherWrapper.canIncreaseCredit(recipient));
+   256	    }
+   257	
+   258	    function testSharedSubGateRoleSetterChangesForBothWrappers() public {
+   259	        IKRCompatibleEnterGate otherWrapper = new IKRCompatibleEnterGate(address(subGate), true);
+   260	        address newRoleSetter = makeAddr("newRoleSetter");
+   261	        vm.prank(creditRoleSetter);
+   262	        subGate.setRoleSetter(true, newRoleSetter);
+   263	        assertEq(wrapper.roleSetter(), newRoleSetter);
+   264	        assertEq(otherWrapper.roleSetter(), newRoleSetter);
+   265	
+   266	        vm.expectRevert(IIKRCompatibleEnterGate.Unauthorized.selector);
+   267	        vm.prank(creditRoleSetter);
+   268	        otherWrapper.addAdmitterFactory(address(adapterFactory));
+   269	        vm.prank(newRoleSetter);
+   270	        otherWrapper.addAdmitterFactory(address(adapterFactory));
+   271	        assertTrue(wrapper.admitterFactory(address(adapterFactory)), "existing registration remains");
+   272	        assertTrue(otherWrapper.admitterFactory(address(adapterFactory)));
+   273	    }
+   274	
+   275	    function testSharedSubGateOpenSides(bool creditOpen, bool debtOpen) public {
+   276	        address openSubGate = deployCode(
+   277	            "WhitelistEnterSubGate.sol:WhitelistEnterSubGate:default",
+   278	            abi.encode(creditRoleSetter, debtRoleSetter, creditOpen, debtOpen)
+   279	        );
+   280	        IKRCompatibleEnterGate first = new IKRCompatibleEnterGate(openSubGate, true);
+   281	        IKRCompatibleEnterGate second = new IKRCompatibleEnterGate(openSubGate, true);
+   282	        assertEq(first.canIncreaseCredit(depositor), creditOpen);
+   283	        assertEq(second.canIncreaseCredit(depositor), creditOpen);
+   284	        assertEq(first.canIncreaseDebt(depositor), debtOpen);
+   285	        assertEq(second.canIncreaseDebt(depositor), debtOpen);
+   286	    }
+   287	}
+
+================================================================================
+FILE: test/periphery/WhitelistEnterSubGateTest.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity ^0.8.0;
+     4	
+     5	import {IEnterGate} from "../../lib/midnight/src/interfaces/IGate.sol";
+     6	import {Test} from "../../lib/forge-std/src/Test.sol";
+     7	import {WhitelistEnterSubGate} from "../../src/adapters/midnight/gates/WhitelistEnterSubGate.sol";
+     8	import {
+     9	    IWhitelistEnterSubGate,
+    10	    SET_IS_WHITELISTED_TYPEHASH,
+    11	    EIP712_DOMAIN_TYPEHASH
+    12	} from "../../src/adapters/midnight/gates/interfaces/IWhitelistEnterSubGate.sol";
+    13	
+    14	bytes constant SET_IS_WHITELISTED_TYPE =
+    15	    "SetIsWhitelisted(bool creditSide,address account,bool newIsWhitelisted,uint256 nonce,uint256 deadline)";
+    16	bytes constant EIP712_DOMAIN_TYPE = "EIP712Domain(uint256 chainId,address verifyingContract)";
+    17	
+    18	contract WhitelistEnterSubGateTest is Test {
+    19	    WhitelistEnterSubGate internal gate;
+    20	    uint256 internal whitelisterPk;
+    21	    uint256 internal whitelister2Pk;
+    22	    address internal creditRoleSetter = makeAddr("creditRoleSetter");
+    23	    address internal debtRoleSetter = makeAddr("debtRoleSetter");
+    24	    address internal whitelister;
+    25	    address internal whitelister2;
+    26	    address internal alice = makeAddr("alice");
+    27	    address internal bob = makeAddr("bob");
+    28	
+    29	    function setUp() public {
+    30	        whitelisterPk = 0xA11CE;
+    31	        whitelister2Pk = 0xB0B;
+    32	        whitelister = vm.addr(whitelisterPk);
+    33	        whitelister2 = vm.addr(whitelister2Pk);
+    34	        gate = _deploy(false, false);
+    35	    }
+    36	
+    37	    /// @dev Deploys a subgate where whitelister is a whitelister on both sides.
+    38	    function _deploy(bool creditOpen, bool debtOpen) internal returns (WhitelistEnterSubGate g) {
+    39	        g = new WhitelistEnterSubGate(creditRoleSetter, debtRoleSetter, creditOpen, debtOpen);
+    40	        vm.prank(creditRoleSetter);
+    41	        g.setIsWhitelister(true, whitelister, true);
+    42	        vm.prank(debtRoleSetter);
+    43	        g.setIsWhitelister(false, whitelister, true);
+    44	    }
+    45	
+    46	    function _roleSetter(bool creditSide) internal view returns (address) {
+    47	        return creditSide ? creditRoleSetter : debtRoleSetter;
+    48	    }
+    49	
+    50	    function _sign(bool creditSide, address account, bool listed, uint256 nonce, uint256 deadline, uint256 pk)
+    51	        internal
+    52	        view
+    53	        returns (uint8 v, bytes32 r, bytes32 s)
+    54	    {
+    55	        bytes32 hashStruct =
+    56	            keccak256(abi.encode(SET_IS_WHITELISTED_TYPEHASH, creditSide, account, listed, nonce, deadline));
+    57	        bytes32 digest = keccak256(bytes.concat("\x19\x01", gate.DOMAIN_SEPARATOR(), hashStruct));
+    58	        return vm.sign(pk, digest);
+    59	    }
+    60	
+    61	    function testSetIsWhitelistedTypeHash() public pure {
+    62	        assertEq(SET_IS_WHITELISTED_TYPEHASH, keccak256(SET_IS_WHITELISTED_TYPE));
+    63	    }
+    64	
+    65	    function testEip712DomainTypeHash() public pure {
+    66	        assertEq(EIP712_DOMAIN_TYPEHASH, keccak256(EIP712_DOMAIN_TYPE));
+    67	    }
+    68	
+    69	    function testDomainSeparator() public view {
+    70	        bytes32 expected = keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, block.chainid, address(gate)));
+    71	        assertEq(gate.DOMAIN_SEPARATOR(), expected);
+    72	    }
+    73	
+    74	    function testConstructor(address _creditRoleSetter, address _debtRoleSetter, bool creditOpen, bool debtOpen)
+    75	        public
+    76	    {
+    77	        vm.expectEmit();
+    78	        emit IWhitelistEnterSubGate.Constructor(_creditRoleSetter, _debtRoleSetter, creditOpen, debtOpen);
+    79	        WhitelistEnterSubGate g = new WhitelistEnterSubGate(_creditRoleSetter, _debtRoleSetter, creditOpen, debtOpen);
+    80	        assertEq(g.roleSetter(true), _creditRoleSetter);
+    81	        assertEq(g.roleSetter(false), _debtRoleSetter);
+    82	        assertEq(g.CREDIT_OPEN(), creditOpen);
+    83	        assertEq(g.DEBT_OPEN(), debtOpen);
+    84	        assertFalse(g.isWhitelister(true, _creditRoleSetter));
+    85	        assertFalse(g.isWhitelister(false, _debtRoleSetter));
+    86	    }
+    87	
+    88	    function testSetRoleSetter(bool creditSide, address newRoleSetter) public {
+    89	        vm.expectEmit();
+    90	        emit IWhitelistEnterSubGate.SetRoleSetter(creditSide, newRoleSetter);
+    91	        vm.prank(_roleSetter(creditSide));
+    92	        gate.setRoleSetter(creditSide, newRoleSetter);
+    93	        assertEq(gate.roleSetter(creditSide), newRoleSetter);
+    94	        // The other side is unaffected.
+    95	        assertEq(gate.roleSetter(!creditSide), _roleSetter(!creditSide));
+    96	    }
+    97	
+    98	    function testSetRoleSetterNotRoleSetter(address caller, bool creditSide, address newRoleSetter) public {
+    99	        vm.assume(caller != _roleSetter(creditSide));
+   100	        vm.expectRevert(IWhitelistEnterSubGate.NotRoleSetter.selector);
+   101	        vm.prank(caller);
+   102	        gate.setRoleSetter(creditSide, newRoleSetter);
+   103	    }
+   104	
+   105	    function testRoleSetterCannotSetOtherSideRoleSetter(bool creditSide, address newRoleSetter) public {
+   106	        vm.expectRevert(IWhitelistEnterSubGate.NotRoleSetter.selector);
+   107	        vm.prank(_roleSetter(!creditSide));
+   108	        gate.setRoleSetter(creditSide, newRoleSetter);
+   109	    }
+   110	
+   111	    function testSetIsWhitelister(bool creditSide, address account, bool isWhitelister_) public {
+   112	        vm.assume(account != whitelister);
+   113	        vm.expectEmit();
+   114	        emit IWhitelistEnterSubGate.SetIsWhitelister(creditSide, account, isWhitelister_);
+   115	        vm.prank(_roleSetter(creditSide));
+   116	        gate.setIsWhitelister(creditSide, account, isWhitelister_);
+   117	        assertEq(gate.isWhitelister(creditSide, account), isWhitelister_);
+   118	        // The other side is unaffected.
+   119	        assertFalse(gate.isWhitelister(!creditSide, account));
+   120	    }
+   121	
+   122	    function testSetIsWhitelisterNotRoleSetter(address caller, bool creditSide, address account, bool isWhitelister_)
+   123	        public
+   124	    {
+   125	        vm.assume(caller != _roleSetter(creditSide));
+   126	        vm.expectRevert(IWhitelistEnterSubGate.NotRoleSetter.selector);
+   127	        vm.prank(caller);
+   128	        gate.setIsWhitelister(creditSide, account, isWhitelister_);
+   129	    }
+   130	
+   131	    function testRoleSetterCannotSetOtherSideWhitelister(bool creditSide, address account, bool isWhitelister_) public {
+   132	        vm.expectRevert(IWhitelistEnterSubGate.NotRoleSetter.selector);
+   133	        vm.prank(_roleSetter(!creditSide));
+   134	        gate.setIsWhitelister(creditSide, account, isWhitelister_);
+   135	    }
+   136	
+   137	    function testWhitelisterCannotSetIsWhitelister(bool creditSide, address account, bool isWhitelister_) public {
+   138	        vm.expectRevert(IWhitelistEnterSubGate.NotRoleSetter.selector);
+   139	        vm.prank(whitelister);
+   140	        gate.setIsWhitelister(creditSide, account, isWhitelister_);
+   141	    }
+   142	
+   143	    function testSetIsWhitelisted(bool creditSide, address account, bool listed) public {
+   144	        vm.expectEmit();
+   145	        emit IWhitelistEnterSubGate.SetIsWhitelisted(whitelister, creditSide, account, listed);
+   146	        vm.prank(whitelister);
+   147	        gate.setIsWhitelisted(creditSide, account, listed);
+   148	        assertEq(gate.isWhitelisted(creditSide, account), listed);
+   149	        assertFalse(gate.isWhitelisted(!creditSide, account));
+   150	    }
+   151	
+   152	    function testSetIsWhitelistedNotWhitelister(address caller, bool creditSide, address account, bool listed) public {
+   153	        vm.assume(caller != whitelister);
+   154	        vm.expectRevert(IWhitelistEnterSubGate.NotWhitelister.selector);
+   155	        vm.prank(caller);
+   156	        gate.setIsWhitelisted(creditSide, account, listed);
+   157	    }
+   158	
+   159	    function testWhitelisterCannotSetOtherSideList(bool creditSide, address account, bool listed) public {
+   160	        // whitelister2 is a whitelister on creditSide only.
+   161	        vm.prank(_roleSetter(creditSide));
+   162	        gate.setIsWhitelister(creditSide, whitelister2, true);
+   163	
+   164	        vm.expectRevert(IWhitelistEnterSubGate.NotWhitelister.selector);
+   165	        vm.prank(whitelister2);
+   166	        gate.setIsWhitelisted(!creditSide, account, listed);
+   167	
+   168	        vm.prank(whitelister2);
+   169	        gate.setIsWhitelisted(creditSide, account, listed);
+   170	        assertEq(gate.isWhitelisted(creditSide, account), listed);
+   171	    }
+   172	
+   173	    function testRevokedWhitelisterCannotSetIsWhitelisted(bool creditSide, address account) public {
+   174	        vm.prank(_roleSetter(creditSide));
+   175	        gate.setIsWhitelister(creditSide, whitelister, false);
+   176	
+   177	        vm.expectRevert(IWhitelistEnterSubGate.NotWhitelister.selector);
+   178	        vm.prank(whitelister);
+   179	        gate.setIsWhitelisted(creditSide, account, true);
+   180	
+   181	        // Still a whitelister on the other side.
+   182	        vm.prank(whitelister);
+   183	        gate.setIsWhitelisted(!creditSide, account, true);
+   184	        assertTrue(gate.isWhitelisted(!creditSide, account));
+   185	    }
+   186	
+   187	    function testMultipleWhitelistersCanSetIsWhitelisted(bool creditSide, address account, address account2) public {
+   188	        vm.assume(account != account2);
+   189	
+   190	        vm.prank(_roleSetter(creditSide));
+   191	        gate.setIsWhitelister(creditSide, whitelister2, true);
+   192	
+   193	        vm.prank(whitelister);
+   194	        gate.setIsWhitelisted(creditSide, account, true);
+   195	        vm.prank(whitelister2);
+   196	        gate.setIsWhitelisted(creditSide, account2, true);
+   197	
+   198	        assertTrue(gate.isWhitelisted(creditSide, account));
+   199	        assertTrue(gate.isWhitelisted(creditSide, account2));
+   200	    }
+   201	
+   202	    function testCreditIncreaseAllowed(address account, address other) public {
+   203	        vm.assume(account != other);
+   204	        vm.prank(whitelister);
+   205	        gate.setIsWhitelisted(true, account, true);
+   206	        assertTrue(gate.creditIncreaseAllowed(account));
+   207	        assertFalse(gate.creditIncreaseAllowed(other));
+   208	    }
+   209	
+   210	    function testCreditIncreaseAllowedIgnoresDebtList(address account, bool listed) public {
+   211	        vm.prank(whitelister);
+   212	        gate.setIsWhitelisted(false, account, listed);
+   213	        assertFalse(gate.creditIncreaseAllowed(account));
+   214	    }
+   215	
+   216	    function testDebtIncreaseAllowed(address account, address other) public {
+   217	        vm.assume(account != other);
+   218	        vm.prank(whitelister);
+   219	        gate.setIsWhitelisted(false, account, true);
+   220	        assertTrue(gate.debtIncreaseAllowed(account));
+   221	        assertFalse(gate.debtIncreaseAllowed(other));
+   222	    }
+   223	
+   224	    function testDebtIncreaseAllowedIgnoresCreditList(address account, bool listed) public {
+   225	        vm.prank(whitelister);
+   226	        gate.setIsWhitelisted(true, account, listed);
+   227	        assertFalse(gate.debtIncreaseAllowed(account));
+   228	    }
+   229	
+   230	    function testSidesAreIndependent(address account, bool creditListed, bool debtListed) public {
+   231	        vm.startPrank(whitelister);
+   232	        gate.setIsWhitelisted(true, account, creditListed);
+   233	        gate.setIsWhitelisted(false, account, debtListed);
+   234	        vm.stopPrank();
+   235	        assertEq(gate.isWhitelisted(true, account), creditListed);
+   236	        assertEq(gate.isWhitelisted(false, account), debtListed);
+   237	        assertEq(gate.creditIncreaseAllowed(account), creditListed);
+   238	        assertEq(gate.debtIncreaseAllowed(account), debtListed);
+   239	    }
+   240	
+   241	    function testOpenCreditSideLetsAnyoneIn(address account, address other) public {
+   242	        vm.assume(account != other);
+   243	        gate = _deploy(true, false);
+   244	        vm.prank(whitelister);
+   245	        gate.setIsWhitelisted(false, account, true);
+   246	
+   247	        assertTrue(gate.creditIncreaseAllowed(account));
+   248	        assertTrue(gate.creditIncreaseAllowed(other));
+   249	        // The debt side still honours its whitelist.
+   250	        assertTrue(gate.debtIncreaseAllowed(account));
+   251	        assertFalse(gate.debtIncreaseAllowed(other));
+   252	    }
+   253	
+   254	    function testOpenDebtSideLetsAnyoneIn(address account, address other) public {
+   255	        vm.assume(account != other);
+   256	        gate = _deploy(false, true);
+   257	        vm.prank(whitelister);
+   258	        gate.setIsWhitelisted(true, account, true);
+   259	
+   260	        assertTrue(gate.debtIncreaseAllowed(account));
+   261	        assertTrue(gate.debtIncreaseAllowed(other));
+   262	        // The credit side still honours its whitelist.
+   263	        assertTrue(gate.creditIncreaseAllowed(account));
+   264	        assertFalse(gate.creditIncreaseAllowed(other));
+   265	    }
+   266	
+   267	    function testOpenSideIgnoresWhitelist(bool creditSide, address account, bool whitelisted) public {
+   268	        gate = _deploy(creditSide, !creditSide);
+   269	        vm.prank(whitelister);
+   270	        gate.setIsWhitelisted(creditSide, account, whitelisted);
+   271	        assertTrue(creditSide ? gate.creditIncreaseAllowed(account) : gate.debtIncreaseAllowed(account));
+   272	    }
+   273	
+   274	    function testSetIsWhitelistedWithSig(
+   275	        bool creditSide,
+   276	        address account,
+   277	        bool listed,
+   278	        uint256 deadline,
+   279	        address relayer
+   280	    ) public {
+   281	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   282	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, whitelisterPk);
+   283	
+   284	        vm.expectEmit();
+   285	        emit IWhitelistEnterSubGate.SetIsWhitelistedWithSig(relayer, whitelister, creditSide, account, listed, 0, 0);
+   286	        // Relayed by an arbitrary account.
+   287	        vm.prank(relayer);
+   288	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   289	
+   290	        assertEq(gate.isWhitelisted(creditSide, account), listed);
+   291	        assertFalse(gate.isWhitelisted(!creditSide, account));
+   292	        assertEq(gate.nonces(creditSide, whitelister, account), 1);
+   293	    }
+   294	
+   295	    function testSetIsWhitelistedWithSigRejectsOtherSide(
+   296	        bool creditSide,
+   297	        address account,
+   298	        bool listed,
+   299	        uint256 deadline
+   300	    ) public {
+   301	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   302	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, whitelisterPk);
+   303	
+   304	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   305	        gate.setIsWhitelistedWithSig(!creditSide, account, listed, 0, deadline, v, r, s);
+   306	    }
+   307	
+   308	    function testSetIsWhitelistedWithSigRejectsOtherSideWhitelister(
+   309	        bool creditSide,
+   310	        address account,
+   311	        bool listed,
+   312	        uint256 deadline
+   313	    ) public {
+   314	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   315	        // whitelister2 is a whitelister on the other side only.
+   316	        vm.prank(_roleSetter(!creditSide));
+   317	        gate.setIsWhitelister(!creditSide, whitelister2, true);
+   318	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, whitelister2Pk);
+   319	
+   320	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   321	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   322	    }
+   323	
+   324	    function testSetIsWhitelistedWithSigAcceptsAnyWhitelister(
+   325	        bool creditSide,
+   326	        address account,
+   327	        bool listed,
+   328	        uint256 deadline,
+   329	        address relayer
+   330	    ) public {
+   331	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   332	        vm.prank(_roleSetter(creditSide));
+   333	        gate.setIsWhitelister(creditSide, whitelister2, true);
+   334	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, whitelister2Pk);
+   335	
+   336	        vm.expectEmit();
+   337	        emit IWhitelistEnterSubGate.SetIsWhitelistedWithSig(relayer, whitelister2, creditSide, account, listed, 0, 0);
+   338	        // Relayed by an arbitrary account.
+   339	        vm.prank(relayer);
+   340	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   341	
+   342	        assertEq(gate.isWhitelisted(creditSide, account), listed);
+   343	        assertEq(gate.nonces(creditSide, whitelister2, account), 1);
+   344	    }
+   345	
+   346	    function testNoncesArePerWhitelister(bool creditSide, address account, uint256 deadline) public {
+   347	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   348	        vm.prank(_roleSetter(creditSide));
+   349	        gate.setIsWhitelister(creditSide, whitelister2, true);
+   350	
+   351	        // Both whitelisters sign for the same account at their own nonce 0.
+   352	        (uint8 v1, bytes32 r1, bytes32 s1) = _sign(creditSide, account, true, 0, deadline, whitelisterPk);
+   353	        (uint8 v2, bytes32 r2, bytes32 s2) = _sign(creditSide, account, true, 0, deadline, whitelister2Pk);
+   354	
+   355	        gate.setIsWhitelistedWithSig(creditSide, account, true, 0, deadline, v1, r1, s1);
+   356	        gate.setIsWhitelistedWithSig(creditSide, account, true, 0, deadline, v2, r2, s2);
+   357	
+   358	        assertEq(gate.nonces(creditSide, whitelister, account), 1);
+   359	        assertEq(gate.nonces(creditSide, whitelister2, account), 1);
+   360	    }
+   361	
+   362	    function testNoncesArePerSide(bool creditSide, address account, uint256 deadline) public {
+   363	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   364	
+   365	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, true, 0, deadline, whitelisterPk);
+   366	        gate.setIsWhitelistedWithSig(creditSide, account, true, 0, deadline, v, r, s);
+   367	        assertEq(gate.nonces(creditSide, whitelister, account), 1);
+   368	        assertEq(gate.nonces(!creditSide, whitelister, account), 0);
+   369	
+   370	        // The other side signature still uses nonce 0.
+   371	        (v, r, s) = _sign(!creditSide, account, true, 0, deadline, whitelisterPk);
+   372	        gate.setIsWhitelistedWithSig(!creditSide, account, true, 0, deadline, v, r, s);
+   373	        assertEq(gate.nonces(creditSide, whitelister, account), 1);
+   374	        assertEq(gate.nonces(!creditSide, whitelister, account), 1);
+   375	    }
+   376	
+   377	    function testSetIsWhitelistedWithSigRejectsRevokedWhitelister(bool creditSide, address account, bool listed)
+   378	        public
+   379	    {
+   380	        uint256 deadline = block.timestamp + 1 days;
+   381	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, whitelisterPk);
+   382	
+   383	        vm.prank(_roleSetter(creditSide));
+   384	        gate.setIsWhitelister(creditSide, whitelister, false);
+   385	
+   386	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   387	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   388	    }
+   389	
+   390	    function testSetIsWhitelistedWithSigRejectsReplayAndTampering() public {
+   391	        uint256 deadline = block.timestamp + 1 days;
+   392	
+   393	        (uint8 v, bytes32 r, bytes32 s) = _sign(true, alice, true, 0, deadline, whitelisterPk);
+   394	        gate.setIsWhitelistedWithSig(true, alice, true, 0, deadline, v, r, s);
+   395	        assertEq(gate.nonces(true, whitelister, alice), 1);
+   396	
+   397	        // replay is a no-op
+   398	        gate.setIsWhitelistedWithSig(true, alice, true, 0, deadline, v, r, s);
+   399	        assertEq(gate.nonces(true, whitelister, alice), 1);
+   400	
+   401	        // wrong side
+   402	        (v, r, s) = _sign(true, alice, false, 0, deadline, whitelisterPk);
+   403	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   404	        gate.setIsWhitelistedWithSig(false, alice, false, 0, deadline, v, r, s);
+   405	
+   406	        // wrong account
+   407	        (v, r, s) = _sign(true, alice, false, 0, deadline, whitelisterPk);
+   408	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   409	        gate.setIsWhitelistedWithSig(true, bob, false, 0, deadline, v, r, s);
+   410	
+   411	        // wrong value
+   412	        (v, r, s) = _sign(true, alice, false, 1, deadline, whitelisterPk);
+   413	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   414	        gate.setIsWhitelistedWithSig(true, alice, true, 1, deadline, v, r, s);
+   415	
+   416	        // wrong deadline
+   417	        (v, r, s) = _sign(true, alice, false, 1, deadline, whitelisterPk);
+   418	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   419	        gate.setIsWhitelistedWithSig(true, alice, false, 1, deadline + 1, v, r, s);
+   420	
+   421	        // wrong nonce
+   422	        (v, r, s) = _sign(true, alice, false, 2, deadline, whitelisterPk);
+   423	        vm.expectRevert(IWhitelistEnterSubGate.InvalidNonce.selector);
+   424	        gate.setIsWhitelistedWithSig(true, alice, false, 2, deadline, v, r, s);
+   425	
+   426	        // wrong domain separator
+   427	        (v, r, s) = _sign(true, bob, true, 0, deadline, whitelisterPk);
+   428	        WhitelistEnterSubGate otherGate = _deploy(false, false);
+   429	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   430	        otherGate.setIsWhitelistedWithSig(true, bob, true, 0, deadline, v, r, s);
+   431	    }
+   432	
+   433	    function testSetIsWhitelistedWithSigStaleNonceSameValueIsNoop(
+   434	        bool creditSide,
+   435	        address account,
+   436	        bool listed,
+   437	        uint256 deadline
+   438	    ) public {
+   439	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   440	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, whitelisterPk);
+   441	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   442	
+   443	        vm.expectEmit();
+   444	        emit IWhitelistEnterSubGate.SetIsWhitelistedWithSig(
+   445	            address(this), whitelister, creditSide, account, listed, 0, 1
+   446	        );
+   447	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   448	
+   449	        assertEq(gate.isWhitelisted(creditSide, account), listed);
+   450	        assertEq(gate.nonces(creditSide, whitelister, account), 1);
+   451	    }
+   452	
+   453	    function testSetIsWhitelistedWithSigStaleNonceChecksSignature(
+   454	        bool creditSide,
+   455	        address account,
+   456	        bool listed,
+   457	        uint256 deadline
+   458	    ) public {
+   459	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   460	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, whitelisterPk);
+   461	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   462	
+   463	        // garbage signature
+   464	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   465	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, 0, bytes32(0), bytes32(0));
+   466	
+   467	        // signature from another account
+   468	        (v, r, s) = _sign(creditSide, account, listed, 0, deadline, whitelister2Pk);
+   469	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   470	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   471	
+   472	        assertEq(gate.isWhitelisted(creditSide, account), listed);
+   473	        assertEq(gate.nonces(creditSide, whitelister, account), 1);
+   474	    }
+   475	
+   476	    function testSetIsWhitelistedWithSigStaleNonceDifferentValue(bool creditSide, address account, uint256 deadline)
+   477	        public
+   478	    {
+   479	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   480	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, true, 0, deadline, whitelisterPk);
+   481	        gate.setIsWhitelistedWithSig(creditSide, account, true, 0, deadline, v, r, s);
+   482	
+   483	        vm.prank(whitelister);
+   484	        gate.setIsWhitelisted(creditSide, account, false);
+   485	
+   486	        vm.expectRevert(IWhitelistEnterSubGate.WhitelistedStatusChanged.selector);
+   487	        gate.setIsWhitelistedWithSig(creditSide, account, true, 0, deadline, v, r, s);
+   488	    }
+   489	
+   490	    function testSetIsWhitelistedWithSigFutureNonce(
+   491	        bool creditSide,
+   492	        address account,
+   493	        bool listed,
+   494	        uint256 nonce,
+   495	        uint256 deadline
+   496	    ) public {
+   497	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   498	        nonce = bound(nonce, 1, type(uint256).max);
+   499	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, nonce, deadline, whitelisterPk);
+   500	
+   501	        vm.expectRevert(IWhitelistEnterSubGate.InvalidNonce.selector);
+   502	        gate.setIsWhitelistedWithSig(creditSide, account, listed, nonce, deadline, v, r, s);
+   503	    }
+   504	
+   505	    function testSetIsWhitelistedWithSigDeadlineExpired(
+   506	        bool creditSide,
+   507	        address account,
+   508	        bool listed,
+   509	        uint256 deadline,
+   510	        uint256 currentTime
+   511	    ) public {
+   512	        deadline = bound(deadline, 0, type(uint256).max - 1);
+   513	        currentTime = bound(currentTime, deadline + 1, type(uint256).max);
+   514	        vm.warp(currentTime);
+   515	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, whitelisterPk);
+   516	
+   517	        vm.expectRevert(IWhitelistEnterSubGate.DeadlineExpired.selector);
+   518	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   519	    }
+   520	
+   521	    function testSetIsWhitelistedWithSigInvalidSigner(
+   522	        uint256 wrongPk,
+   523	        bool creditSide,
+   524	        address account,
+   525	        bool listed,
+   526	        uint256 deadline
+   527	    ) public {
+   528	        wrongPk = bound(wrongPk, 1, type(uint128).max);
+   529	        vm.assume(vm.addr(wrongPk) != whitelister);
+   530	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   531	        (uint8 v, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, wrongPk);
+   532	
+   533	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   534	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, v, r, s);
+   535	    }
+   536	
+   537	    function testSetIsWhitelistedWithSigEcrecoverReturnsZero(
+   538	        bool creditSide,
+   539	        address account,
+   540	        bool listed,
+   541	        uint256 deadline
+   542	    ) public {
+   543	        deadline = bound(deadline, block.timestamp, type(uint256).max);
+   544	        (, bytes32 r, bytes32 s) = _sign(creditSide, account, listed, 0, deadline, whitelisterPk);
+   545	
+   546	        // Invalid v (valid values are 27/28) -> ecrecover returns address(0).
+   547	        vm.expectRevert(IWhitelistEnterSubGate.InvalidSigner.selector);
+   548	        gate.setIsWhitelistedWithSig(creditSide, account, listed, 0, deadline, 0, r, s);
+   549	    }
+   550	
+   551	    function testCannotServeAsEnterGate(address account) public {
+   552	        gate = _deploy(true, true);
+   553	        vm.expectRevert();
+   554	        IEnterGate(address(gate)).canIncreaseCredit(account);
+   555	        vm.expectRevert();
+   556	        IEnterGate(address(gate)).canIncreaseDebt(account);
+   557	    }
+   558	
+   559	    function testMulticall(address account, bool creditListed, address account2, bool debtListed) public {
+   560	        bytes[] memory data = new bytes[](2);
+   561	        data[0] = abi.encodeCall(IWhitelistEnterSubGate.setIsWhitelisted, (true, account, creditListed));
+   562	        data[1] = abi.encodeCall(IWhitelistEnterSubGate.setIsWhitelisted, (false, account2, debtListed));
+   563	
+   564	        vm.prank(whitelister);
+   565	        gate.multicall(data);
+   566	
+   567	        assertEq(gate.isWhitelisted(true, account), creditListed);
+   568	        assertEq(gate.isWhitelisted(false, account2), debtListed);
+   569	    }
+   570	
+   571	    function testMulticallBubblesRevert(address caller, bool creditSide, address account, bool listed) public {
+   572	        vm.assume(caller != whitelister);
+   573	        bytes[] memory data = new bytes[](1);
+   574	        data[0] = abi.encodeCall(IWhitelistEnterSubGate.setIsWhitelisted, (creditSide, account, listed));
+   575	
+   576	        // Called by a non-whitelister: the inner call reverts and the multicall must bubble it up.
+   577	        vm.expectRevert(IWhitelistEnterSubGate.NotWhitelister.selector);
+   578	        vm.prank(caller);
+   579	        gate.multicall(data);
+   580	    }
+   581	}
+
+================================================================================
+PDF: audits/2026-10-12-midnight-adapter-cantina-draft.pdf
+================================================================================
+Security Review
+
+T
+
+Cantina Managed
+
+AF
+
+MORPHO: MIDNIGHT-VAULT-ADAPTER
+
+DR
+
+Cantina Managed review by:
+
+Saw-mon and Natalie, Lead Security Researcher
+
+November 19, 2026
+
+Contents
+Introduction
+1.1 About Cantina . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+1.2 Disclaimer . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+1.3 Risk assessment . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+1.3.1 Severity Classification . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+2
+2
+2
+2
+2
+
+2 Security Review Summary
+2.1 Scope . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+3
+3
+
+3 Findings
+3.1 Medium Risk . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.1.1 Blended-rate updates hide allocator-controlled round-trip losses from redeeming
+shareholders . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.2 Low Risk . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.2.1 Batch revokes might fail due to race conditions . . . . . . . . . . . . . . . . . . . . . .
+3.2.2 isRatified does not bind ratification to the configured Midnight . . . . . . . . .
+3.2.3 Midnight adapter duration caps omit the positive absolute cap check . . . . . . . .
+3.2.4 Pending force-sale authorization allows an allocator to enlarge the position before
+selling it at zero price . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.2.5 onBuy might revert due to stale allocation checks . . . . . . . . . . . . . . . . . . .
+3.2.6 Mid-flight MidnightAdapter break allocation cap invariants . . . . . . . . . . . . .
+3.2.7 Exiting a distressed market relaxes face-value protection for healthy markets . .
+3.2.8 Repeated buy callbacks lower the rate through rounding and accelerate yield
+recognition . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.2.9 Root ratifiers can approve offers naming another ratifier . . . . . . . . . . . . . . . .
+3.2.10 Midnight risk controls lack directional timelocks . . . . . . . . . . . . . . . . . . . . . .
+3.2.11 Rounding carried value up breaks the blended buy-rate lower bound . . . . . . . .
+3.3 Example . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.4 Recommendation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.5 Gas Optimization . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.5.1
+durations in the factory contract could be packed . . . . . . . . . . . . . . . . . .
+3.6 Informational . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.6.1 Duplicate inherited functions . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.6.2 Divergence in adapter cap id derivation . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.6.3 Minor issues . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+3.6.4 Represent Midnight credit sale policies with a per-market enum . . . . . . . . . . .
+3.6.5 Depositors can time entry ahead of early Midnight withdrawals . . . . . . . . . . . .
+3.6.6 Rate-rounding bias shifts yield recognition between shareholder cohorts . . . . .
+
+4
+4
+
+DR
+
+AF
+
+T
+
+1
+
+Cantina Managed
+
+1
+
+4
+6
+6
+6
+7
+7
+8
+8
+9
+9
+10
+11
+11
+12
+13
+14
+14
+14
+14
+15
+15
+16
+17
+17
+
+November 19, 2026
+
+1
+
+Introduction
+
+1.1
+
+About Cantina
+
+Cantina is a security platform that pairs a world-class network of security researchers with agentic AI
+to help teams building onchain find and fix real risk. Through managed reviews, competitions, and
+bounties, Cantina secures protocols before vulnerabilities can be exploited.
+Learn more at cantina.security
+
+1.2
+
+Disclaimer
+
+1.3
+
+Risk assessment
+
+1.3.1
+
+Severity Classification
+
+Impact: High
+Critical
+High
+Medium
+
+Impact: Medium
+High
+Medium
+Low
+
+Impact: Low
+Medium
+Low
+Low
+
+AF
+
+Severity level
+Likelihood: high
+Likelihood: medium
+Likelihood: low
+
+T
+
+Cantina Managed provides a detailed evaluation of the security posture of the code at a particular
+moment based on the information available at the time of the review. While Cantina Managed endeavors
+to identify and disclose all potential security issues, it cannot guarantee that every vulnerability will
+be detected or that the code will be entirely secure against all possible attacks. The assessment
+is conducted based on the specific commit and version of the code provided. Any subsequent
+modifications to the code may introduce new vulnerabilities that were absent during the initial review.
+Therefore, any changes made to the code require a new security review to ensure that the code
+remains secure. Please be advised that the Cantina Managed security review is not a replacement for
+continuous security measures such as penetration testing, vulnerability scanning, and regular code
+reviews.
+
+DR
+
+The severity of security issues found during the security review is categorized based on the above
+table. Critical findings have a high likelihood of being exploited and must be addressed immediately.
+High findings are almost certain to occur, easy to perform, or not easy but highly incentivized thus
+must be fixed as soon as possible.
+Medium findings are conditionally possible or incentivized but are still relatively likely to occur and
+should be addressed. Low findings are a rare combination of circumstances to exploit, or offer little to
+no incentive to exploit but are recommended to be addressed.
+Lastly, some findings might represent objective improvements that should be addressed but do not
+impact the project’s overall security (Gas and Informational findings).
+
+Cantina Managed
+
+2
+
+November 19, 2026
+
+2
+
+Security Review Summary
+
+Morpho is a trustless and efficient lending primitive with permissionless market creation.
+From Oct 12th to Oct 23rd the Cantina team conducted a review of vault-v2 on commit hash 6476e9d9.
+The team identified a total of 19 issues:
+Issues Found
+
+2.1
+
+Count
+0
+0
+1
+11
+1
+6
+19
+
+Fixed
+0
+0
+0
+0
+0
+0
+0
+
+Acknowledged
+0
+0
+0
+0
+0
+0
+0
+
+T
+
+Severity
+Critical Risk
+High Risk
+Medium Risk
+Low Risk
+Gas Optimizations
+Informational
+Total
+
+Scope
+
+AF
+
+The security review had the following components in scope for vault-v2 on commit hash 6476e9d9:
+
+DR
+
+src
+├── adapters
+│
+├── MidnightAdapter.sol
+│
+├── MidnightAdapterFactory.sol
+│
+├── interfaces
+│
+│
+├── IMidnightAdapter.sol
+│
+│
+└── IMidnightAdapterFactory.sol
+│
+├── libraries
+│
+│
+└── DurationsLib.sol
+│
+└── ratifiers
+│
+├── MidnightAdapterPriceRatifierV1.sol
+│
+├── MidnightAdapterRateRatifierV1.sol
+│
+└── interfaces
+│
+├── IMidnightAdapterPriceRatifierV1.sol
+│
+└── IMidnightAdapterRateRatifierV1.sol
+├── imports
+│
+└── MidnightImport.sol
+└── libraries
+└── MathLib.sol
+
+Cantina Managed
+
+3
+
+November 19, 2026
+
+3
+
+Findings
+
+3.1
+
+Medium Risk
+
+3.1.1
+
+Blended-rate updates hide allocator-controlled round-trip losses from redeeming shareholders
+
+Severity: Medium Risk.
+Context: MidnightAdapter.sol#L375-L382, MidnightAdapter.sol#L448-L459.
+Description: An allocator can arrange a loss-making round trip in the same credit while preserving
+the vault's immediate reported asset value. The cash loss is capitalized into the remaining position by
+lowering its accounting rate. Either trade order can produce this result: sell then buy using shortfall
+absorption, or buy then sell using purchase-rate blending alone. A coordinated shareholder can
+redeem before the resulting reduction in future earnings is reflected in share value, leaving continuing
+shareholders to bear the loss. Controlled counterparties can receive the execution spread directly.
+
+T
+
+The ordinary onSell shortfall path adds the shortfall to the remaining credit's amortized value and
+recomputes its rate. onBuy subsequently adds the repurchase cost to that value. This behavior is
+intentional and documented; the concern is its use for shareholder conversions when an allocator
+controls execution terms and timing.
+
+AF
+
+This introduces an allocator capability absent from the other two adapters in this repo. MorphoVault
+V1Adapter deposits and withdraws through the underlying ERC4626 vault, and values its holdings
+through that vault's previewRedeem . MorphoMarketV1AdapterV2 supplies and withdraws through
+Morpho, and values its tracked shares using underlying market balances. Those allocation paths
+do not let the parent vault's allocator choose bilateral execution prices that reset an adapter-local
+discount curve. MidnightAdapter therefore adds execution-price and carrying-value discretion
+beyond selecting allocation amounts and destinations within caps.
+Allocators can choose those terms through either of two routes:
+
+DR
+
+• Adapter-maker offers. Allocators can approve offer roots in both supplied sub-ratifiers: Mi
+dnightAdapterPriceRatifierV1 and MidnightAdapterRateRatifierV1 . They can also enable
+sub-ratifiers, which the adapter uses for offer authorization. A controlled counterparty takes the
+authorized offers. The rate ratifier's price bound is against the rate in the allocator-approved leaf,
+rather than an independent price reference.
+
+• Adapter-taker execution. The allocator-only take endpoint forwards an allocator-selected
+counterparty offer to Midnight with the adapter as taker. The counterparty maker must authorize
+its offer, but the adapter's own sub-ratifiers do not independently approve that price. Settlement
+callbacks and all adapter constraints still apply.
+
+Ignoring rounding, fees, defaults, and time elapsed between settlements, let the initial cash be K, net
+credit C, remaining maturity T > 0, and carrying value V = C/(1 + rT ). Sell q credit for ps < q/(1 + rT )
+and repurchase the same net credit for pb > ps . Write ` = pb − ps . The updates yield.
+Vs = V − ps ,
+
+Vb = Vs + pb = V + `.
+
+The final credit remains C, but cash falls to K − `. Nevertheless,
+Bafter = (K − `) + (V + `) = K + V = Bbefore ,
+
+rb =
+
+C/(V + `) − 1
+< r.
+T
+
+The same contractual position now has ` less cash backing it, with no immediate accounting loss. Its
+future earnings shrink from C − V to C − V − `. Changing the rate changes the accrual path rather
+than restoring the missing cash.
+If a shareholder redeems fraction x of supply immediately afterward, the simplified payout remains
+x(K + V ). A same-position valuation that recognized the cash loss would instead pay x(K + V − `).
+The departing holder avoids x` of the loss. If the allocator also controls the trading counterparty, that
+counterparty captures ` before external fees and costs; merely paying a spread to an unrelated party
+does not establish allocator profit.
+
+Cantina Managed
+
+4
+
+November 19, 2026
+
+This sell-first construction requires forceSellable == false , noSalesWithShortfall == false ,
+noSalesBelowFaceValue == false , suitable market gates and offer terms, funding, cap headroom,
+and a liquid redemption path. Both resets must satisfy minRate ; the purchase must also satisfy
+boughtNetCredit >= paidAssets . In particular,
+V − ps ≤
+
+C −q
+,
+1 + minRate T
+
+V +`≤
+
+C
+.
+1 + minRate T
+
+The second bound limits the round-trip loss to available discount headroom; the intermediate sale
+imposes its own constraint. Existing caps bound affected exposure, but returning to the same credit
+quantity does not necessarily breach them.
+Buy-first variant without a sale shortfall. Write m = minRate > 0 and Dm = 1 + mT , and assume the
+initial rate exceeds m. First buy q net credit for a price chosen to bring the blended rate exactly to m:
+pb =
+
+C +q
+− V.
+Dm
+
+C
+− V > 0.
+Dm
+
+AF
+
+` = pb − ps =
+
+T
+
+Then sell q net credit at that rate, receiving ps = q/Dm < q. The sale exactly matches the sold credit's
+current carrying value, so it has no shortfall and does not reset the rate. The final position has the
+original C credit, carrying value C/Dm , and cash loss.
+
+Again, aggregate reported value is unchanged. This consumes the initial position's full rate headroom
+above m without invoking shortfall absorption. Thus noSalesWithShortfall == true does not block
+the buy-first variant. The purchase must remain at or below face value:
+pb ≤ q
+
+⇐⇒
+
+q≥
+
+C/Dm − V
+.
+1 − 1/Dm
+
+DR
+
+Consequently, sufficiently large temporary exposure and purchase funding are required; caps must
+admit C + q, not merely the final C. The newly bought credit has a standalone rate below m, but onBuy
+checks the resulting blended rate instead. At m = 0, a positive-headroom purchase that reaches the
+floor exactly would require paying above face value and revert; the below-face-value sale variant
+therefore requires m > 0. Exact equality at the floor is an idealized construction that ignores rounding
+and tick granularity.
+The vault's growth cap can restrict recognition, but this construction needs no increase in reported assets. Choose an initial state whose carrying value is already recognized and an immediate exit funded
+from idle cash. redeem then uses the accounting conversion value, subject to gates and liquidity.
+Exact payouts include virtual offsets and fee shares; the fraction formulas above are explanatory
+approximations.
+Recommendation: Do not treat noSalesWithShortfall as sufficient protection: it blocks the sellfirst construction but leaves the buy-first construction available. A strict policy against consuming
+existing earnings headroom must also prevent purchases from lowering the existing market's stored
+rate. If shortfall sales are supported, recognize their shortfall immediately in the asset value used
+for shareholder conversions instead of adding it to the remaining credit's carrying value; preserve
+the remaining position's pre-sale discount curve, or maintain an equivalent loss adjustment without
+double counting it over time.
+If rate dilution is an intended allocation operation, enforce price or loss limits approved independently
+of the allocator on both purchases and sales, covering both maker and taker paths. An allocatorapproved sub-ratifier root, a blended minRate , or a growth cap alone does not provide that independent constraint. A standalone purchase-rate floor of minRate blocks the exact floor-reaching
+example but can still permit dilution toward the floor and smaller loss-making round trips; it is not a
+complete replacement for an execution-quality policy.
+
+Cantina Managed
+
+5
+
+November 19, 2026
+
+One concrete constraint is a per-market minimum execution rate for buys, rbuy,min , and maximum
+execution rate for sells, rsell,max , with rbuy,min > rsell,max ≥ 0. For the same net credit quantity q and
+remaining maturity T > 0, enforce.
+pb ≤
+
+q
+1 + rbuy,min T
+
+<
+
+q
+1 + rsell,max T
+
+≤ ps .
+
+This makes a loss-making same-timestamp round trip in the same credit impossible, independent of
+trade order or the stored blended rate. Enforce the bounds on actual settlement proceeds and costs
+relative to net credit, accounting for fees and conservative rounding, in both onBuy and onSell ;
+offer ratification alone does not cover allocator-selected direct takes. Configure the bounds independently of the allocator and preserve their ordering across updates. The strict gap imposes a bid/ask
+spread and can reduce executable liquidity.
+
+Low Risk
+
+3.2.1
+
+Batch revokes might fail due to race conditions
+
+Severity: Low Risk.
+
+AF
+
+3.2
+
+T
+
+ℹ Note:
+This constraint addresses the described immediate round trips, not independent
+fair valuation, losses from changing prices over time, or trades across economically
+different markets (same type of manipulations can also be performed in cross-market
+situations, ie. sell on one market and buy on another).
+
+Context: MidnightAdapter.sol#L131.
+
+Description: If a sentinel or the curator tries to batch revoke a group of pending actions and if
+another sentinel (for example) frontruns (might not even be malicious) the batch revoke to just revoke
+one pending action out of the group, the batch revoke would fail. This is in contrast to the provided
+guidelines:
+
+DR
+
+We don’t prevent no-ops: instead, we want to allow them, because it is regularly
+annoying when they are prevented. Please flag prevented no-ops! We don’t care
+about optimizing the gas of no-ops calls.
+
+Recommendation: Remove the require statement and if needed one can instead emit an event if the
+pending action was already revoked when the revoke gets called.
+ℹ Note:
+The recommendation also applies to other adapter and vault implementations.
+
+3.2.2
+
+isRatified does not bind ratification to the configured Midnight
+
+Severity: Low Risk.
+Context: MidnightAdapter.sol#L336.
+Description: Let M be the adapter's immutable midnight . Ratification is intended for offers executed by M , but isRatified checks neither msg.sender == M nor offer.market.midnight == M .
+For an otherwise valid offer and sub-ratifier proof, an arbitrary caller can obtain the same ratification
+result as M . An offer naming another Midnight can also pass if the approved sub-ratifier accepts
+it. The liquidation-lock check nevertheless queries M , so the checked state need not belong to the
+offer's execution domain.
+
+Cantina Managed
+
+6
+
+November 19, 2026
+
+The correct Midnight implementation checks market.midnight == address(this) when initializing
+a market. This binds an offer to the executing Midnight, but the adapter does not independently bind
+either to M .
+Recommendation: Require msg.sender == midnight and offer.market.midnight == midnight
+before querying market state or invoking the sub-ratifier.
+Together these enforce msg.
+sender == offer.market.midnight == midnight .
+3.2.3
+
+Midnight adapter duration caps omit the positive absolute cap check
+
+Severity: Low Risk.
+Context: MidnightAdapter.sol#L413-L414, VaultV2.sol#L551-L552, VaultV2.sol#L577.
+Description: Let Ai be the allocation of an affected duration and Ci its absolute cap. VaultV2.
+allocateInternal requires both Ci > 0 and Ai ≤ Ci . The duration checks in MidnightAdapter.onBuy
+enforce only the latter.
+
+T
+
+For Ai = Ci = 0, the check passes. Thus a zero-unit buy with no remaining exposure in the affected
+duration can succeed despite its absolute cap being unset or disabled. A successful zero-unit call
+therefore does not establish that the duration caps are configured for a subsequent positive purchase.
+Positive exposure still reverts against a zero cap.
+
+AF
+
+Recommendation: Cache IVaultV2(parentVault).absoluteCap(id) and require it to be greater
+than zero before checking the allocation. Apply this check to each affected duration, matching the
+vault's cap validation and rejecting unset or disabled absolute caps even when the checked allocation
+is zero.
+
+DR
+
+ℹ Note:
+The similar check is also missing from the deallocation routes (ie, if there is already
+an existing allocation for the adapter/duration combo). The custom adapter/duration
+allocations are slightly different since they can continuously update based on time,
+specially ifP
+all the allocated markets time to maturity go below the 1st duration.
+j
+> aAs ,d =
+∆tjm ≥d anet > In the above summation the index j runs through all the
+allocated markets. One can see how the above summation is time-dependent based
+on ∆tjm (time to maturity of the jth market).
+
+3.2.4
+
+Pending force-sale authorization allows an allocator to enlarge the position before selling it at
+zero price
+
+Severity: Low Risk.
+
+Context: MidnightAdapter.sol#L451-L459.
+
+Description: Let Cm be the adapter's net credit in market m when the curator submits setForce
+Sellable(m) , and T its execution time. Assume noSalesBelowFaceValue == false , a malicious allocator, and available liquidity and cap headroom for further purchases in m.
+The submission only records an execution timestamp. Purchases remain permitted until force
+Sellable becomes true. Immediately before execution, the allocator can therefore purchase additional net credit ∆Cm under the ordinary purchase checks.
+At T , anyone can execute the pending action. The market-wide flag applies to the resulting position
+Cm + ∆Cm , without binding the authorization to the exposure present at submission. The allocator can
+then authorize a zero-price sell offer and have a controlled buyer take it. onSell skips the shortfall
+and minimum-rate checks, allowing the entire position to be sold for zero proceeds.
+Thus, newly purchased exposure inherits a pending relaxation of loss constraints. The loss can include
+all assets spent on the late purchases, subject to existing caps and available liquidity.
+
+Cantina Managed
+
+7
+
+November 19, 2026
+
+Proof of Concept:
+1. The curator allows sales below face value and submits setForceSellable(m) with a nonzero
+timelock. The market remains eligible for purchases.
+2. Just before T , the allocator uses vault liquidity to purchase ∆Cm credit in m, within the configured
+caps and purchase constraints.
+3. At T , the allocator executes setForceSellable(m) .
+4. The allocator ratifies an adapter sell offer covering its entire current credit position at tick = 0 ,
+using an enabled sub-ratifier and maxUnits as the offer cap. A controlled buyer satisfying the
+market's gate takes the offer.
+5. Tick zero represents price zero, so seller proceeds are zero. The adapter transfers the credit and
+records the loss without enforcing the shortfall or minimum-rate limits. The buyer may still owe
+Midnight's settlement fee.
+
+onBuy might revert due to stale allocation checks
+
+Severity: Low Risk.
+
+AF
+
+3.2.5
+
+T
+
+Recommendation: Track pending force-sale authorization per market and reject purchases from
+submission onward. This prevents an allocator from increasing the position during the notice period. An
+allocated liquidity as credits as well as allocation through other adapters (an allocator can deallocate
+from other adapters and allocate through the Midnight adapter depending on the caps and headroom)
+would still be vulnerable to the above exploit at the pending action's execution time.
+
+Context: MidnightAdapter.sol#L547.
+
+Description: The duration allocation calculation uses state values of netCredit for the allocated
+markets. The live values can only be smaller (or equal) to the stale ones. The smaller case would be
+because of some bad debt loss accounting:
+
+DR
+
+ad =
+
+X
+
+ajnet
+
+∆tjm
+
+Thus the duration allocation checks perform a potentially stronger checks that one might anticipate.
+If the values used were the live values, some onBuy operations could potentially pass closes to the
+caps.
+The same issue of stale values in aggregated allocations also exist in VaultV2 and the other adapters.
+But for those the stale values could be higher or lower than the live values, whereas in this case the
+stale values can only be higher (or the same) as the live values.
+Recommendation: One could pull live net credits for all allocated markets or the above can be
+documented.
+3.2.6
+
+Mid-flight MidnightAdapter break allocation cap invariants
+
+Severity: Low Risk.
+Context: MidnightAdapter.sol#L394-L426.
+Description: The onBuy mechanism if not enough liquidity is available in the parentAdapter first
+deallocates liquidity from the provided fundingAdapter (which could be the same adapter as well),
+then checks the allocation duration and other capped allocations in the inner IVaultV2(parentVault)
+.allocate(...) .
+Before the allocation checks and before deallocation from the fundingAdapter , it is possible that
+the allocation cap invariants would be broken. For example, assume we want to cap all the allocated
+liquidity with a specific collateral token Tc with cap 100. Let's say 100 of Tc is allocated through the
+
+Cantina Managed
+
+8
+
+November 19, 2026
+
+MidnightAdapter (which can be redeemed right away) and the current parent vault liquidity is 0.
+The funding adapter provided thorough the onBuy callback is the same adapter and the net credit
+bought is 100 (with price of 1 for simplicity). Thus before entering onBuy the net credit for the
+MidnightAdapter would be 200 breaking the cap invariant mid-flight (even though after the deallocation the allocation invariants would pass). In this case the withdrawable net credit gets re-invested
+in the same or different Midnight market.
+
+Midnight’s self-funding flow permits gross credit exposure to exceed configured caps before redeeming the funding position. Unlike existing adapters, funding is obtained after entering the new
+position. Confirm whether caps are intended to bound this intermediate exposure or only exposure
+after funding completes.
+Recommendation: It might make sense to perform the allocation cap invariant checks before the
+deallocation logic if these invariants are desired to be satisfied even mid-flight. This would also mean
+to extract the capped invariants from the allocate logic and perform them in the onBuy as well.
+3.2.7
+
+Exiting a distressed market relaxes face-value protection for healthy markets
+
+T
+
+Severity: Low Risk.
+
+Context: (No context files were provided by the reviewer).
+
+AF
+
+Description: noSalesBelowFaceValue applies globally. Suppose market A has buy offers at face
+value, while distressed market B has only offers below its amortized value. To exit B, the curator
+must disable the global face-value floor, even when using forceSellable(B) to isolate shortfall
+permission.
+An allocator can then sell A below face value despite available face-value offers. Keeping noSales
+WithShortfall = true only requires proceeds to cover A's amortized value; it does not preserve its
+remaining expected interest. Thus, authorizing B's exit also permits avoidable losses of future proceeds in A. forceSellable(B) cannot isolate this relaxation because the face-value check precedes
+its market-specific override.
+
+DR
+
+Recommendation: Make below-face-value permission market-specific, allowing the curator to authorize B's discounted exit while retaining A's face-value floor.
+For a more detailed design change see: Represent Midnight credit sale policies with a per-market
+enum.
+3.2.8
+
+Repeated buy callbacks lower the rate through rounding and accelerate yield recognition
+
+Severity: Low Risk.
+
+Context: MidnightAdapter.sol#L376-L381.
+
+Description: onBuy recomputes the rate of the entire existing position even when both bought
+net credit and payment are zero. Rounding the carried value up and the derived rate down can lower
+the rate without an economic trade. Repeating the callback increases reported assets and advances
+recognition of future earnings. A no-op should preserve the position's valuation at a fixed timestamp.
+For net credit N > 0, remaining maturity T > 0, stored rate r and W = 1018 , a zero fill computes:
+
+A=
+
+NW
+W + rT
+
+
+
+r0 =
+
+,
+
+
+
+(N − A)W
+AT
+
+
+.
+
+When the original discounted value is nonintegral, r0 < r. Consequently, realAssets can increase
+despite unchanged net credit and cash. The increase per zero fill is bounded by dN T /W e base units.
+At fixed credit and timestamp, cumulative appreciation after k fills is at most the smaller of the remaining discount and kdN T /W e. Integral discounted values are fixed points, including at positive rates;
+reaching par is not guaranteed. minRate can stop further calls earlier.
+
+Cantina Managed
+
+9
+
+November 19, 2026
+
+Midnight permits zero-unit takes and invokes the buyer callback. An ordinary taker can reuse a ratified
+buy offer whose allowed-taker policy admits them, including an exactly exhausted offer: zero units
+add nothing to consumed and equality with the cap passes. An offer with consumed above its cap fails.
+Offer authorization, start/expiry, accessible tick, continuous-fee cap and settlement-price arithmetic
+still apply. Zero fills incur no amount-based fee and require no taker credit or collateral when the taker
+has no debt. Entry gates are short-circuited because neither credit nor debt increases.
+The adapter must remain registered and authorized to allocate. Its maturity, maxTtm , forceSellable ,
+allocation caps and duration caps must permit the callback. The funding branch is not entered for
+zero payment. This is permissionless use of an operator-approved offer, not an authorization bypass
+or a malicious-operator scenario.
+
+T
+
+The vault snapshot and rate cap constrain extraction. onBuy accrues before changing the rate; after
+a positive firstTotalAssets snapshot, further accruals in that transaction use stored accounting.
+A depositor can enter before or after the zero fills at that snapshot's price, but cannot realize the
+increase by redeeming in the same transaction. They must hold shares into a later transaction with a
+later timestamp. Recognition then requires marginal maxRate headroom; ordinary yield may already
+consume it. Performance fees dilute recognized gains, management fees remain time-based, and
+redemption requires the applicable gates and available liquidity. Zero fills create no liquidity, and force
+deallocation requires an actual sale and caller funding.
+
+AF
+
+Reported value never exceeds net credit. The consequence is early allocation of existing future
+earnings to current shareholders, potentially including a temporary depositor, rather than creation
+of additional credit. Remaining holders retain less future yield and exposure to later defaults. Calls
+can also bring the rate to minRate , causing sufficiently marginal subsequent buys to revert; a call
+that would persist a lower rate reverts atomically. Higher-yield buys and withdrawals are not generally
+blocked.
+Recommendation: Preserve the stored rate when both bought net credit and payment are zero.
+Retain accrual, net-credit synchronization, market removal and cap checks; returning early from the
+whole callback would skip useful loss synchronization.
+
+DR
+
+Rejecting zero units alone does not address the same precision effect through dust purchases. Define
+an economic minimum trade size relative to the position's rounding error, or revise valuation/cost-basis
+accounting so repeated negligible trades cannot realize rounding across the whole existing position.
+The correction should preserve no-op valuation and bound appreciation by the economic contribution
+of a trade plus a nonaccumulating precision allowance.
+3.2.9
+
+Root ratifiers can approve offers naming another ratifier
+
+Severity: Low Risk.
+
+Context: MidnightAdapter.sol#L336.
+
+Description: MidnightAdapter.isRatified does not require offer.ratifier == address(this) . An
+offer naming another ratifier can therefore return CALLBACK_SUCCESS if it satisfies the adapter's other
+checks and an enabled sub-ratifier approves it. External consumers querying the adapter directly
+may interpret this response as validation by the offer's designated root ratifier, although that ratifier
+was never consulted and may reject the offer.
+ℹ Note:
+The same omission occurs in Midnight's SetterRatifier , EcrecoverRatifier ,
+PriceRatifierV1 , and RateRatifierV1 . When used as root ratifiers, these implementations likewise approve qualifying offers without checking that the offer names
+them.
+Midnight.take authorizes and calls offer.ratifier , so its dispatch already enforces this correspondence. Other consumers receive no such protection.
+Recommendation: Require offer.ratifier == address(this) in MidnightAdapter.isRatified
+and implementations intended exclusively as root ratifiers. Keep implementations intended as sub-

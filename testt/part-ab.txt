@@ -1,0 +1,1500 @@
+   533	
+   534	    function allocate(address adapter, bytes memory data, uint256 assets) external {
+   535	        require(isAllocator[msg.sender], ErrorsLib.Unauthorized());
+   536	        allocateInternal(adapter, data, assets);
+   537	    }
+   538	
+   539	    function allocateInternal(address adapter, bytes memory data, uint256 assets) internal {
+   540	        require(isAdapter[adapter], ErrorsLib.NotAdapter());
+   541	
+   542	        accrueInterest();
+   543	
+   544	        SafeERC20Lib.safeTransfer(asset, adapter, assets);
+   545	        (bytes32[] memory ids, int256 change) = IAdapter(adapter).allocate(data, assets, msg.sig, msg.sender);
+   546	
+   547	        for (uint256 i; i < ids.length; i++) {
+   548	            Caps storage _caps = caps[ids[i]];
+   549	            // forge-lint: disable-next-item(unsafe-typecast) allocation < 2**255.
+   550	            _caps.allocation = (int256(_caps.allocation) + change).toUint256();
+   551	
+   552	            require(_caps.absoluteCap > 0, ErrorsLib.ZeroAbsoluteCap());
+   553	            require(_caps.allocation <= _caps.absoluteCap, ErrorsLib.AbsoluteCapExceeded());
+   554	            require(
+   555	                _caps.relativeCap == WAD || _caps.allocation <= firstTotalAssets.mulDivDown(_caps.relativeCap, WAD),
+   556	                ErrorsLib.RelativeCapExceeded()
+   557	            );
+   558	        }
+   559	        emit EventsLib.Allocate(msg.sender, adapter, assets, ids, change);
+   560	    }
+   561	
+   562	    function deallocate(address adapter, bytes memory data, uint256 assets) external {
+   563	        require(isAllocator[msg.sender] || isSentinel[msg.sender], ErrorsLib.Unauthorized());
+   564	        deallocateInternal(adapter, data, assets);
+   565	    }
+   566	
+   567	    function deallocateInternal(address adapter, bytes memory data, uint256 assets)
+   568	        internal
+   569	        returns (bytes32[] memory)
+   570	    {
+   571	        require(isAdapter[adapter], ErrorsLib.NotAdapter());
+   572	
+   573	        // forge-lint: disable-next-item(reentrancy-no-eth) this reentrancy is proven to be safe.
+   574	        (bytes32[] memory ids, int256 change) = IAdapter(adapter).deallocate(data, assets, msg.sig, msg.sender);
+   575	
+   576	        for (uint256 i; i < ids.length; i++) {
+   577	            Caps storage _caps = caps[ids[i]];
+   578	            require(_caps.allocation > 0, ErrorsLib.ZeroAllocation());
+   579	            // forge-lint: disable-next-item(unsafe-typecast) allocation < 2**255.
+   580	            _caps.allocation = (int256(_caps.allocation) + change).toUint256();
+   581	        }
+   582	
+   583	        SafeERC20Lib.safeTransferFrom(asset, adapter, address(this), assets);
+   584	        emit EventsLib.Deallocate(msg.sender, adapter, assets, ids, change);
+   585	        return ids;
+   586	    }
+   587	
+   588	    /// @dev Whether newLiquidityAdapter is an adapter is checked in allocate/deallocate.
+   589	    /// @dev newLiquidityData is indexed in the event so it cannot be read from logs.
+   590	    function setLiquidityAdapterAndData(address newLiquidityAdapter, bytes memory newLiquidityData) external {
+   591	        require(isAllocator[msg.sender], ErrorsLib.Unauthorized());
+   592	        liquidityAdapter = newLiquidityAdapter;
+   593	        liquidityData = newLiquidityData;
+   594	        emit EventsLib.SetLiquidityAdapterAndData(msg.sender, newLiquidityAdapter, newLiquidityData);
+   595	    }
+   596	
+   597	    function setMaxRate(uint256 newMaxRate) external {
+   598	        require(isAllocator[msg.sender], ErrorsLib.Unauthorized());
+   599	        require(newMaxRate <= MAX_MAX_RATE, ErrorsLib.MaxRateTooHigh());
+   600	
+   601	        accrueInterest();
+   602	
+   603	        // forge-lint: disable-next-item(unsafe-typecast) safe because newMaxRate <= MAX_MAX_RATE < 2**64-1.
+   604	        maxRate = uint64(newMaxRate);
+   605	        emit EventsLib.SetMaxRate(newMaxRate);
+   606	    }
+   607	
+   608	    /* EXCHANGE RATE FUNCTIONS */
+   609	
+   610	    function accrueInterest() public {
+   611	        (uint256 newTotalAssets, uint256 performanceFeeShares, uint256 managementFeeShares) = accrueInterestView();
+   612	        emit EventsLib.AccrueInterest(_totalAssets, newTotalAssets, performanceFeeShares, managementFeeShares);
+   613	        _totalAssets = newTotalAssets.toUint128();
+   614	        if (firstTotalAssets == 0) firstTotalAssets = newTotalAssets;
+   615	        if (performanceFeeShares != 0) createShares(performanceFeeRecipient, performanceFeeShares);
+   616	        if (managementFeeShares != 0) createShares(managementFeeRecipient, managementFeeShares);
+   617	        // forge-lint: disable-next-item(unsafe-typecast) safe because block.timestamp < 2**64.
+   618	        lastUpdate = uint64(block.timestamp);
+   619	    }
+   620	
+   621	    /// @dev Returns newTotalAssets, performanceFeeShares, managementFeeShares.
+   622	    /// @dev The management fee is not bound to the interest, so it can make the share price go down.
+   623	    /// @dev The management fees is taken even if the vault incurs some losses.
+   624	    /// @dev Both fees are rounded down, so fee recipients could receive less than expected.
+   625	    /// @dev The performance fee is taken on the "distributed interest" (which differs from the "real interest" because of the max rate).
+   626	    function accrueInterestView() public view returns (uint256, uint256, uint256) {
+   627	        if (firstTotalAssets != 0) return (_totalAssets, 0, 0);
+   628	        uint256 elapsed = block.timestamp - lastUpdate;
+   629	        uint256 realAssets = IERC20(asset).balanceOf(address(this));
+   630	        for (uint256 i = 0; i < adapters.length; i++) {
+   631	            realAssets += IAdapter(adapters[i]).realAssets();
+   632	        }
+   633	        uint256 maxTotalAssets = _totalAssets + (_totalAssets * elapsed).mulDivDown(maxRate, WAD);
+   634	        uint256 newTotalAssets = MathLib.min(realAssets, maxTotalAssets);
+   635	        uint256 interest = newTotalAssets.zeroFloorSub(_totalAssets);
+   636	
+   637	        // The performance fee assets may be rounded down to 0 if interest * fee < WAD.
+   638	        uint256 performanceFeeAssets = interest > 0 && performanceFee > 0 && canReceiveShares(performanceFeeRecipient)
+   639	            ? interest.mulDivDown(performanceFee, WAD)
+   640	            : 0;
+   641	        // The management fee is taken on newTotalAssets to make all approximations consistent (interacting less increases fees).
+   642	        uint256 managementFeeAssets = elapsed > 0 && managementFee > 0 && canReceiveShares(managementFeeRecipient)
+   643	            ? (newTotalAssets * elapsed).mulDivDown(managementFee, WAD)
+   644	            : 0;
+   645	
+   646	        // Interest should be accrued at least every 10 years to avoid fees exceeding total assets.
+   647	        uint256 newTotalAssetsWithoutFees = newTotalAssets - performanceFeeAssets - managementFeeAssets;
+   648	        uint256 performanceFeeShares =
+   649	            performanceFeeAssets.mulDivDown(totalSupply + virtualShares, newTotalAssetsWithoutFees + 1);
+   650	        uint256 managementFeeShares =
+   651	            managementFeeAssets.mulDivDown(totalSupply + virtualShares, newTotalAssetsWithoutFees + 1);
+   652	
+   653	        return (newTotalAssets, performanceFeeShares, managementFeeShares);
+   654	    }
+   655	
+   656	    /// @dev Returns previewed minted shares.
+   657	    function previewDeposit(uint256 assets) public view returns (uint256) {
+   658	        (uint256 newTotalAssets, uint256 performanceFeeShares, uint256 managementFeeShares) = accrueInterestView();
+   659	        uint256 newTotalSupply = totalSupply + performanceFeeShares + managementFeeShares;
+   660	        return assets.mulDivDown(newTotalSupply + virtualShares, newTotalAssets + 1);
+   661	    }
+   662	
+   663	    /// @dev Returns previewed deposited assets.
+   664	    function previewMint(uint256 shares) public view returns (uint256) {
+   665	        (uint256 newTotalAssets, uint256 performanceFeeShares, uint256 managementFeeShares) = accrueInterestView();
+   666	        uint256 newTotalSupply = totalSupply + performanceFeeShares + managementFeeShares;
+   667	        return shares.mulDivUp(newTotalAssets + 1, newTotalSupply + virtualShares);
+   668	    }
+   669	
+   670	    /// @dev Returns previewed redeemed shares.
+   671	    function previewWithdraw(uint256 assets) public view returns (uint256) {
+   672	        (uint256 newTotalAssets, uint256 performanceFeeShares, uint256 managementFeeShares) = accrueInterestView();
+   673	        uint256 newTotalSupply = totalSupply + performanceFeeShares + managementFeeShares;
+   674	        return assets.mulDivUp(newTotalSupply + virtualShares, newTotalAssets + 1);
+   675	    }
+   676	
+   677	    /// @dev Returns previewed withdrawn assets.
+   678	    function previewRedeem(uint256 shares) public view returns (uint256) {
+   679	        (uint256 newTotalAssets, uint256 performanceFeeShares, uint256 managementFeeShares) = accrueInterestView();
+   680	        uint256 newTotalSupply = totalSupply + performanceFeeShares + managementFeeShares;
+   681	        return shares.mulDivDown(newTotalAssets + 1, newTotalSupply + virtualShares);
+   682	    }
+   683	
+   684	    /// @dev Returns corresponding shares (rounded down).
+   685	    /// @dev Takes into account performance and management fees.
+   686	    function convertToShares(uint256 assets) external view returns (uint256) {
+   687	        return previewDeposit(assets);
+   688	    }
+   689	
+   690	    /// @dev Returns corresponding assets (rounded down).
+   691	    /// @dev Takes into account performance and management fees.
+   692	    function convertToAssets(uint256 shares) external view returns (uint256) {
+   693	        return previewRedeem(shares);
+   694	    }
+   695	
+   696	    /* MAX FUNCTIONS */
+   697	
+   698	    /// @dev Gross underestimation because being revert-free cannot be guaranteed when calling the gate.
+   699	    function maxDeposit(address) external pure returns (uint256) {
+   700	        return 0;
+   701	    }
+   702	
+   703	    /// @dev Gross underestimation because being revert-free cannot be guaranteed when calling the gate.
+   704	    function maxMint(address) external pure returns (uint256) {
+   705	        return 0;
+   706	    }
+   707	
+   708	    /// @dev Gross underestimation because being revert-free cannot be guaranteed when calling the gate.
+   709	    function maxWithdraw(address) external pure returns (uint256) {
+   710	        return 0;
+   711	    }
+   712	
+   713	    /// @dev Gross underestimation because being revert-free cannot be guaranteed when calling the gate.
+   714	    function maxRedeem(address) external pure returns (uint256) {
+   715	        return 0;
+   716	    }
+   717	
+   718	    /* USER MAIN FUNCTIONS */
+   719	
+   720	    /// @dev Returns minted shares.
+   721	    function deposit(uint256 assets, address onBehalf) external returns (uint256) {
+   722	        accrueInterest();
+   723	        uint256 shares = previewDeposit(assets);
+   724	        enter(assets, shares, onBehalf);
+   725	        return shares;
+   726	    }
+   727	
+   728	    /// @dev Returns deposited assets.
+   729	    function mint(uint256 shares, address onBehalf) external returns (uint256) {
+   730	        accrueInterest();
+   731	        uint256 assets = previewMint(shares);
+   732	        enter(assets, shares, onBehalf);
+   733	        return assets;
+   734	    }
+   735	
+   736	    /// @dev Internal function for deposit and mint.
+   737	    function enter(uint256 assets, uint256 shares, address onBehalf) internal {
+   738	        require(canReceiveShares(onBehalf), ErrorsLib.CannotReceiveShares());
+   739	        require(canSendAssets(msg.sender), ErrorsLib.CannotSendAssets());
+   740	
+   741	        SafeERC20Lib.safeTransferFrom(asset, msg.sender, address(this), assets);
+   742	        createShares(onBehalf, shares);
+   743	        _totalAssets += assets.toUint128();
+   744	        emit EventsLib.Deposit(msg.sender, onBehalf, assets, shares);
+   745	
+   746	        if (liquidityAdapter != address(0)) allocateInternal(liquidityAdapter, liquidityData, assets);
+   747	    }
+   748	
+   749	    /// @dev Returns redeemed shares.
+   750	    function withdraw(uint256 assets, address receiver, address onBehalf) public returns (uint256) {
+   751	        accrueInterest();
+   752	        uint256 shares = previewWithdraw(assets);
+   753	        exit(assets, shares, receiver, onBehalf);
+   754	        return shares;
+   755	    }
+   756	
+   757	    /// @dev Returns withdrawn assets.
+   758	    function redeem(uint256 shares, address receiver, address onBehalf) external returns (uint256) {
+   759	        accrueInterest();
+   760	        uint256 assets = previewRedeem(shares);
+   761	        exit(assets, shares, receiver, onBehalf);
+   762	        return assets;
+   763	    }
+   764	
+   765	    /// @dev Internal function for withdraw and redeem.
+   766	    function exit(uint256 assets, uint256 shares, address receiver, address onBehalf) internal {
+   767	        require(canSendShares(onBehalf), ErrorsLib.CannotSendShares());
+   768	        require(canReceiveAssets(receiver), ErrorsLib.CannotReceiveAssets());
+   769	
+   770	        uint256 idleAssets = IERC20(asset).balanceOf(address(this));
+   771	        if (assets > idleAssets && liquidityAdapter != address(0)) {
+   772	            deallocateInternal(liquidityAdapter, liquidityData, assets - idleAssets);
+   773	        }
+   774	
+   775	        if (msg.sender != onBehalf) {
+   776	            uint256 _allowance = allowance[onBehalf][msg.sender];
+   777	            if (_allowance != type(uint256).max) allowance[onBehalf][msg.sender] = _allowance - shares;
+   778	        }
+   779	
+   780	        deleteShares(onBehalf, shares);
+   781	        _totalAssets -= assets.toUint128();
+   782	        SafeERC20Lib.safeTransfer(asset, receiver, assets);
+   783	        emit EventsLib.Withdraw(msg.sender, receiver, onBehalf, assets, shares);
+   784	    }
+   785	
+   786	    /// @dev Returns shares withdrawn as penalty.
+   787	    /// @dev When calling this function, a penalty is taken from onBehalf, in order to discourage allocation manipulations.
+   788	    /// @dev The penalty is taken as a withdrawal for which assets are returned to the vault. In consequence, totalAssets is decreased normally along with totalSupply (the share price doesn't change except because of rounding errors), but the amount of assets actually controlled by the vault is not decreased.
+   789	    /// @dev If a user has A assets in the vault, and that the vault is already fully illiquid, and the vault has been accrued in the current transaction, the optimal amount to force deallocate in order to exit the vault is min(liquidity_of_market, A / (1 + penalty)). This ensures that either the market is empty or that it leaves no shares nor liquidity after exiting.
+   790	    function forceDeallocate(address adapter, bytes memory data, uint256 assets, address onBehalf)
+   791	        external
+   792	        returns (uint256)
+   793	    {
+   794	        bytes32[] memory ids = deallocateInternal(adapter, data, assets);
+   795	        uint256 penaltyAssets = assets.mulDivUp(forceDeallocatePenalty[adapter], WAD);
+   796	        uint256 penaltyShares = withdraw(penaltyAssets, address(this), onBehalf);
+   797	        emit EventsLib.ForceDeallocate(msg.sender, adapter, assets, onBehalf, ids, penaltyAssets);
+   798	        return penaltyShares;
+   799	    }
+   800	
+   801	    /* ERC20 FUNCTIONS */
+   802	
+   803	    /// @dev Returns success (always true because reverts on failure).
+   804	    function transfer(address to, uint256 shares) external returns (bool) {
+   805	        require(to != address(0), ErrorsLib.ZeroAddress());
+   806	
+   807	        require(canSendShares(msg.sender), ErrorsLib.CannotSendShares());
+   808	        require(canReceiveShares(to), ErrorsLib.CannotReceiveShares());
+   809	
+   810	        balanceOf[msg.sender] -= shares;
+   811	        balanceOf[to] += shares;
+   812	        emit EventsLib.Transfer(msg.sender, to, shares);
+   813	        return true;
+   814	    }
+   815	
+   816	    /// @dev Returns success (always true because reverts on failure).
+   817	    function transferFrom(address from, address to, uint256 shares) external returns (bool) {
+   818	        require(from != address(0), ErrorsLib.ZeroAddress());
+   819	        require(to != address(0), ErrorsLib.ZeroAddress());
+   820	
+   821	        require(canSendShares(from), ErrorsLib.CannotSendShares());
+   822	        require(canReceiveShares(to), ErrorsLib.CannotReceiveShares());
+   823	
+   824	        if (msg.sender != from) {
+   825	            uint256 _allowance = allowance[from][msg.sender];
+   826	            if (_allowance != type(uint256).max) {
+   827	                allowance[from][msg.sender] = _allowance - shares;
+   828	                emit EventsLib.AllowanceUpdatedByTransferFrom(from, msg.sender, _allowance - shares);
+   829	            }
+   830	        }
+   831	
+   832	        balanceOf[from] -= shares;
+   833	        balanceOf[to] += shares;
+   834	        emit EventsLib.Transfer(from, to, shares);
+   835	        return true;
+   836	    }
+   837	
+   838	    /// @dev Returns success (always true because reverts on failure).
+   839	    function approve(address spender, uint256 shares) external returns (bool) {
+   840	        allowance[msg.sender][spender] = shares;
+   841	        emit EventsLib.Approval(msg.sender, spender, shares);
+   842	        return true;
+   843	    }
+   844	
+   845	    /// @dev Signature malleability is not explicitly prevented but it is not a problem thanks to the nonce.
+   846	    function permit(address _owner, address spender, uint256 shares, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
+   847	        external
+   848	    {
+   849	        require(deadline >= block.timestamp, ErrorsLib.PermitDeadlineExpired());
+   850	
+   851	        uint256 nonce = nonces[_owner]++;
+   852	        bytes32 hashStruct = keccak256(abi.encode(PERMIT_TYPEHASH, _owner, spender, shares, nonce, deadline));
+   853	        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR(), hashStruct));
+   854	        // forge-lint: disable-next-item(ecrecover) malleability is ok thanks to the nonce.
+   855	        address recoveredAddress = ecrecover(digest, v, r, s);
+   856	        require(recoveredAddress != address(0) && recoveredAddress == _owner, ErrorsLib.InvalidSigner());
+   857	
+   858	        allowance[_owner][spender] = shares;
+   859	        emit EventsLib.Approval(_owner, spender, shares);
+   860	        emit EventsLib.Permit(_owner, spender, shares, nonce, deadline);
+   861	    }
+   862	
+   863	    function createShares(address to, uint256 shares) internal {
+   864	        require(to != address(0), ErrorsLib.ZeroAddress());
+   865	        balanceOf[to] += shares;
+   866	        totalSupply += shares;
+   867	        emit EventsLib.Transfer(address(0), to, shares);
+   868	    }
+   869	
+   870	    function deleteShares(address from, uint256 shares) internal {
+   871	        require(from != address(0), ErrorsLib.ZeroAddress());
+   872	        balanceOf[from] -= shares;
+   873	        totalSupply -= shares;
+   874	        emit EventsLib.Transfer(from, address(0), shares);
+   875	    }
+   876	
+   877	    /* PERMISSIONED TOKEN FUNCTIONS */
+   878	
+   879	    function canReceiveShares(address account) public view returns (bool) {
+   880	        return receiveSharesGate == address(0) || IReceiveSharesGate(receiveSharesGate).canReceiveShares(account);
+   881	    }
+   882	
+   883	    function canSendShares(address account) public view returns (bool) {
+   884	        return sendSharesGate == address(0) || ISendSharesGate(sendSharesGate).canSendShares(account);
+   885	    }
+   886	
+   887	    function canReceiveAssets(address account) public view returns (bool) {
+   888	        return account == address(this) || receiveAssetsGate == address(0)
+   889	            || IReceiveAssetsGate(receiveAssetsGate).canReceiveAssets(account);
+   890	    }
+   891	
+   892	    function canSendAssets(address account) public view returns (bool) {
+   893	        return sendAssetsGate == address(0) || ISendAssetsGate(sendAssetsGate).canSendAssets(account);
+   894	    }
+   895	}
+
+================================================================================
+FILE: src/interfaces/IAdapter.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	/// @dev See VaultV2 NatSpec comments for more details on adapter's spec.
+     6	interface IAdapter {
+     7	    /// @dev Returns the market' ids and the change in assets on this market.
+     8	    function allocate(bytes memory data, uint256 assets, bytes4 selector, address sender)
+     9	        external
+    10	        returns (bytes32[] memory ids, int256 change);
+    11	
+    12	    /// @dev Returns the market' ids and the change in assets on this market.
+    13	    function deallocate(bytes memory data, uint256 assets, bytes4 selector, address sender)
+    14	        external
+    15	        returns (bytes32[] memory ids, int256 change);
+    16	
+    17	    /// @dev Returns the current value of the investments of the adapter (in underlying asset).
+    18	    function realAssets() external view returns (uint256 assets);
+    19	}
+
+================================================================================
+FILE: src/interfaces/IGate.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	interface IReceiveSharesGate {
+     6	    function canReceiveShares(address account) external view returns (bool);
+     7	}
+     8	
+     9	interface ISendSharesGate {
+    10	    function canSendShares(address account) external view returns (bool);
+    11	}
+    12	
+    13	interface IReceiveAssetsGate {
+    14	    function canReceiveAssets(address account) external view returns (bool);
+    15	}
+    16	
+    17	interface ISendAssetsGate {
+    18	    function canSendAssets(address account) external view returns (bool);
+    19	}
+
+================================================================================
+FILE: src/interfaces/IVaultV2.sol
+================================================================================
+     1	// SPDX-License-Identifier: MIT
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity >=0.5.0;
+     4	
+     5	import {IERC4626} from "./IERC4626.sol";
+     6	import {IERC2612} from "./IERC2612.sol";
+     7	
+     8	struct Caps {
+     9	    uint256 allocation;
+    10	    uint128 absoluteCap;
+    11	    uint128 relativeCap;
+    12	}
+    13	
+    14	interface IVaultV2 is IERC4626, IERC2612 {
+    15	    // State variables
+    16	    function virtualShares() external view returns (uint256);
+    17	    function owner() external view returns (address);
+    18	    function curator() external view returns (address);
+    19	    function receiveSharesGate() external view returns (address);
+    20	    function sendSharesGate() external view returns (address);
+    21	    function receiveAssetsGate() external view returns (address);
+    22	    function sendAssetsGate() external view returns (address);
+    23	    function adapterRegistry() external view returns (address);
+    24	    function isSentinel(address account) external view returns (bool);
+    25	    function isAllocator(address account) external view returns (bool);
+    26	    function firstTotalAssets() external view returns (uint256);
+    27	    function _totalAssets() external view returns (uint128);
+    28	    function lastUpdate() external view returns (uint64);
+    29	    function maxRate() external view returns (uint64);
+    30	    function adapters(uint256 index) external view returns (address);
+    31	    function adaptersLength() external view returns (uint256);
+    32	    function isAdapter(address account) external view returns (bool);
+    33	    function allocation(bytes32 id) external view returns (uint256);
+    34	    function absoluteCap(bytes32 id) external view returns (uint256);
+    35	    function relativeCap(bytes32 id) external view returns (uint256);
+    36	    function forceDeallocatePenalty(address adapter) external view returns (uint256);
+    37	    function liquidityAdapter() external view returns (address);
+    38	    function liquidityData() external view returns (bytes memory);
+    39	    function timelock(bytes4 selector) external view returns (uint256);
+    40	    function abdicated(bytes4 selector) external view returns (bool);
+    41	    function executableAt(bytes memory data) external view returns (uint256);
+    42	    function performanceFee() external view returns (uint96);
+    43	    function performanceFeeRecipient() external view returns (address);
+    44	    function managementFee() external view returns (uint96);
+    45	    function managementFeeRecipient() external view returns (address);
+    46	
+    47	    // Gating
+    48	    function canSendShares(address account) external view returns (bool);
+    49	    function canReceiveShares(address account) external view returns (bool);
+    50	    function canSendAssets(address account) external view returns (bool);
+    51	    function canReceiveAssets(address account) external view returns (bool);
+    52	
+    53	    // Multicall
+    54	    function multicall(bytes[] memory data) external;
+    55	
+    56	    // Owner functions
+    57	    function setOwner(address newOwner) external;
+    58	    function setCurator(address newCurator) external;
+    59	    function setIsSentinel(address account, bool isSentinel) external;
+    60	    function setName(string memory newName) external;
+    61	    function setSymbol(string memory newSymbol) external;
+    62	
+    63	    // Timelocks for curator functions
+    64	    function submit(bytes memory data) external;
+    65	    function revoke(bytes memory data) external;
+    66	
+    67	    // Curator functions
+    68	    function setIsAllocator(address account, bool newIsAllocator) external;
+    69	    function setReceiveSharesGate(address newReceiveSharesGate) external;
+    70	    function setSendSharesGate(address newSendSharesGate) external;
+    71	    function setReceiveAssetsGate(address newReceiveAssetsGate) external;
+    72	    function setSendAssetsGate(address newSendAssetsGate) external;
+    73	    function setAdapterRegistry(address newAdapterRegistry) external;
+    74	    function addAdapter(address account) external;
+    75	    function removeAdapter(address account) external;
+    76	    function increaseTimelock(bytes4 selector, uint256 newDuration) external;
+    77	    function decreaseTimelock(bytes4 selector, uint256 newDuration) external;
+    78	    function abdicate(bytes4 selector) external;
+    79	    function setPerformanceFee(uint256 newPerformanceFee) external;
+    80	    function setManagementFee(uint256 newManagementFee) external;
+    81	    function setPerformanceFeeRecipient(address newPerformanceFeeRecipient) external;
+    82	    function setManagementFeeRecipient(address newManagementFeeRecipient) external;
+    83	    function increaseAbsoluteCap(bytes memory idData, uint256 newAbsoluteCap) external;
+    84	    function decreaseAbsoluteCap(bytes memory idData, uint256 newAbsoluteCap) external;
+    85	    function increaseRelativeCap(bytes memory idData, uint256 newRelativeCap) external;
+    86	    function decreaseRelativeCap(bytes memory idData, uint256 newRelativeCap) external;
+    87	    function setMaxRate(uint256 newMaxRate) external;
+    88	    function setForceDeallocatePenalty(address adapter, uint256 newForceDeallocatePenalty) external;
+    89	
+    90	    // Allocator functions
+    91	    function allocate(address adapter, bytes memory data, uint256 assets) external;
+    92	    function deallocate(address adapter, bytes memory data, uint256 assets) external;
+    93	    function setLiquidityAdapterAndData(address newLiquidityAdapter, bytes memory newLiquidityData) external;
+    94	
+    95	    // Exchange rate
+    96	    function accrueInterest() external;
+    97	    function accrueInterestView()
+    98	        external
+    99	        view
+   100	        returns (uint256 newTotalAssets, uint256 performanceFeeShares, uint256 managementFeeShares);
+   101	
+   102	    // Force deallocate
+   103	    function forceDeallocate(address adapter, bytes memory data, uint256 assets, address onBehalf)
+   104	        external
+   105	        returns (uint256 penaltyShares);
+   106	}
+
+================================================================================
+FILE: lib/midnight/src/Midnight.sol
+================================================================================
+     1	// SPDX-License-Identifier: BUSL-1.1
+     2	// Copyright (c) 2026 Morpho Association
+     3	pragma solidity 0.8.34;
+     4	
+     5	import {UtilsLib} from "./libraries/UtilsLib.sol";
+     6	import {IdLib} from "./libraries/IdLib.sol";
+     7	import {TickLib} from "./libraries/TickLib.sol";
+     8	import {SafeTransferLib} from "./libraries/SafeTransferLib.sol";
+     9	import {EventsLib} from "./libraries/EventsLib.sol";
+    10	import "./libraries/ConstantsLib.sol"; // forge-lint: disable-line(unaliased-plain-import)
+    11	import "./interfaces/ICallbacks.sol"; // forge-lint: disable-line(unaliased-plain-import)
+    12	import {IOracle} from "./interfaces/IOracle.sol";
+    13	import {IRatifier} from "./interfaces/IRatifier.sol";
+    14	import {IEnterGate, ILiquidatorGate} from "./interfaces/IGate.sol";
+    15	import {IMidnight, Market, Offer, CollateralParams, MarketState, Position} from "./interfaces/IMidnight.sol";
+    16	
+    17	/// MARKETS
+    18	/// @dev The maximum time to maturity is 100 years.
+    19	/// @dev Markets have at most 128 collaterals.
+    20	/// @dev Collaterals list must be sorted by collateral address (ascending, no duplicates), and not empty.
+    21	/// @dev Within a market, a borrower can use at most MAX_COLLATERALS_PER_BORROWER (16) collaterals simultaneously.
+    22	/// @dev The case LLTV = 1 is special, and should be used with care, notably:
+    23	/// - It has no overcollateralization, so unhealthy positions will almost always realize bad debt when liquidated. In particular, the RCF (see LIQUIDATIONS section) is "inactive", meaning liquidations can always liquidate everything.
+    24	/// - It has no liquidation incentive, so liquidators repay at exactly the oracle price (plus roundings).
+    25	/// @dev To check if a market has been touched, check if tickSpacing(marketId) > 0.
+    26	/// @dev When some assets become withdrawable before maturity (after a repayment or a liquidation), there is an incentive to take resting sell offers with price < 1 (more precisely price < 1 - settlementFee) and withdraw instantly. Lenders (and the fee claimer) might also race to withdraw first.
+    27	///
+    28	/// MULTI-COLLATERAL MARKETS
+    29	/// @dev Borrowers can supply/withdraw their collaterals at any time, subject only to a health check on withdrawal. In particular, the borrowers of multi-collateral markets can completely change their collateral composition.
+    30	/// @dev Liquidation reverts if any of the activated collaterals' oracle reverts (see LIVENESS).
+    31	/// @dev The oracle-quoted liquidator incentive (i.e., maxRepayable * (LIF-1)) might not be constant across activated collaterals. Hence, liquidators may have a preference order over collaterals when liquidating.
+    32	///
+    33	/// SETTLEMENT FEES
+    34	/// @dev A default settlement fee (per loan token) is set on new markets. Then, the fee setter can override it.
+    35	/// @dev The settlement fee is a piecewise linear function on the TTM (time to maturity). It is computed with linear approximation between breakpoints.
+    36	/// @dev Settlement fee breakpoint indices: 0=0d, 1=1d, 2=7d, 3=30d, 4=90d, 5=180d, 6=360d.
+    37	/// @dev For TTM > 360d, the settlement fee is the fee at the 360d breakpoint.
+    38	/// @dev Post-maturity, the settlement fee is the fee at the 0d breakpoint.
+    39	/// @dev Settlement fees are stored in cbp (centi-basis-points): settlementFee / CBP.
+    40	/// @dev One cbp is 1e-6 WAD, i.e. 0.01 bps. This fits each breakpoint in 16 bits.
+    41	/// @dev Max settlement fee is defined per index: 50 bps for ttm=360 days, scaled linearly (except for 0d, 0.14 bps).
+    42	///
+    43	/// CONTINUOUS FEES
+    44	/// @dev A default continuous fee (per loan token) is set on new markets. Then, the fee setter can override it.
+    45	/// @dev The fee is tracked per lender via pendingFee in each position. If the market's continuous fee changes, the pending fee of existing lenders is not updated (=> their fee is fixed). If the market's continuous fee is decreased lenders might self-take to exit and re-enter to reduce their pending fee (at the cost of the settlement fee).
+    46	/// @dev In the absence of bad debt realizations, the face value of a lender's position is credit - pendingFee.
+    47	/// @dev An offer cannot be taken if its continuousFeeCap value is lower than the current market continuous fee. This ensures maker buyers can protect against future continuous fee increases.
+    48	///
+    49	/// LIQUIDATIONS
+    50	/// @dev Accounts are liquidatable only if they are either unhealthy or the maturity has passed. The liquidation shouldn't be locked either.
+    51	/// @dev Liquidations are locked for the seller during the callbacks of take.
+    52	/// @dev Liquidations can revert for other reasons, see LIVENESS.
+    53	/// @dev There are two liquidation modes: The "post-maturity mode", available after the market's maturity, and the "normal mode", available if the borrower is unhealthy. After maturity, an unhealthy borrower's liquidator can choose between both modes.
+    54	/// @dev In the "normal mode", the liquidation incentive factor (LIF) is the computed maxLif and the liquidation amount is capped by what is needed to put back the position into health ("recovery close factor", or "RCF").
+    55	/// @dev The RCF condition is (omitting scaling and roundings):
+    56	///   newDebt >= newMaxDebt <=> debt - repaidUnits >= maxDebt - repaidUnits*LIF*LLTV
+    57	///                         <=> repaidUnits <= (debt-maxDebt) / (1 - LIF*LLTV).
+    58	/// @dev maxRepaid is rounded up such that it doesn't prevent to liquidate enough to put back the account into health.
+    59	/// @dev When LIF*LLTV = 1, repaying never restores health, so the RCF is inactive and the whole position can be liquidated.
+    60	/// @dev The RCF is deactivated for small collateral amount, essentially to mitigate issues with liquidations that are too small compared to the gas cost. More precisely, it is deactivated if the liquidation could leave a collateral with a value that would not be enough to repay rcfThreshold units. Which means (omitting scaling and roundings):
+    61	///   minNewCollateral * liquidatedCollatPrice / LIF < rcfThreshold
+    62	///     <=> (collateral - maxRepaid * LIF / liquidatedCollatPrice) * liquidatedCollatPrice / LIF < rcfThreshold
+    63	///     <=> collateral * liquidatedCollatPrice / LIF - maxRepaid < rcfThreshold
+    64	/// @dev Nothing prevents borrowers from opening small positions / takers and liquidators from leaving small positions that might not be profitable to liquidate because of gas cost. The RCF deactivation at rcfThreshold just prevents the systemic aspect (liquidations with RCF progressively reducing the position's sizes).
+    65	/// @dev In the "post-maturity mode", the LIF (liquidation incentive factor) grows linearly from 1 at maturity to the computed maxLif at maturity + TIME_TO_MAX_LIF, and the RCF is deactivated.
+    66	/// @dev In both modes, maxLif is used to determine if the account has some bad debt, to always assume the worst case.
+    67	///
+    68	/// SLASHING
+    69	/// @dev When a borrower's bad debt is realized, it is socialized among lenders in this market.
+    70	/// @dev At each lender's next interaction, their credit is slashed proportionally.
+    71	///
+    72	/// GROUPS
+    73	/// @dev Groups are useful to have a global offered amount shared across multiple offers ("One cancels the other").
+    74	/// @dev To work as expected, all offers in the same group should have the same maker, direction (offer.buy), max values and loan token.
+    75	///
+    76	/// OFFER SIZE
+    77	/// @dev Exactly one of maxAssets or maxUnits must be nonzero per offer (take reverts otherwise).
+    78	/// @dev maxAssets caps max buyer assets if offer.buy is true, and caps max seller assets otherwise.
+    79	/// @dev If maxAssets > 0, assets are capped to maxAssets, otherwise units are capped to maxUnits.
+    80	/// @dev Midnight can call the callback of offers through a no-op take, even if those offers have consumed==max.
+    81	/// @dev Fully consumed assets-based offers can still be taken for nonzero units when the asset amount added to consumed is zero.
+    82	/// @dev consumed can be increased manually by the maker or authorized accounts.
+    83	///
+    84	/// TICK SPACING
+    85	/// @dev Offers can only be placed at ticks that are multiples of the market's spacing.
+    86	/// @dev Newly created markets start at the global DEFAULT_TICK_SPACING.
+    87	/// @dev The tickSpacingSetter can decrease the spacing to a divisor of the current spacing, unlocking new ticks only.
+    88	///
+    89	/// AUTHORIZATIONS
+    90	/// @dev All functions that change the position, consumed and authorization are accessible to the user and to any account that has been authorized. Thus, to scope authorizations one should authorize a smart-contract with scoped behavior.
+    91	/// @dev When authorizing a smart-contract, one should consider:
+    92	/// - The targets/functions that the account can call. At least Midnight's functions should be considered, but other contracts might re-use Midnight's authorization mapping too (e.g ratifiers and authorizers). In particular, authorized accounts can authorize other accounts on behalf of the user.
+    93	/// - Under which conditions the account can return CALLBACK_SUCCESS when its isRatified function is called.
+    94	/// @dev updatePosition and liquidate (for liquidatable users) also impact the position and are permissionless.
+    95	///
+    96	/// ROUNDINGS
+    97	/// @dev assets are rounded against the taker and in favor of the maker in take (in particular a take with non-zero units could end up with buyerAssets or sellerAssets equal to zero). Therefore, the settlement fee has no defined rounding direction, which could lead to fees manipulations on chains with very cheap gas.
+    98	/// @dev pendingFee updates are rounded in favor of the user. It could lead to fees manipulations too.
+    99	/// @dev maxDebt is rounded down in isHealthy and liquidate.
+   100	/// @dev lossFactor is rounded up so lenders collectively lose a bit more than badDebt on each bad debt realization.
+   101	/// @dev If a market loses almost all of its value to bad debt over its lifetime, then the accounting of the loss may become extremely imprecise (against the user), potentially leading to a total loss. Note that the take function reverts when the loss factor is maxed out.
+   102	/// @dev updatePosition rounds credit down, so each lender loses a bit at their next interaction after a bad debt realization.
+   103	/// @dev repaidUnits/seizedAssets computations round against the liquidator.
+   104	///
+   105	/// GATES
+   106	/// @dev Gates are optional (address(0) = unrestricted).
+   107	/// @dev The entry gate can prevent increasing credit or debt in the market.
+   108	/// @dev In particular, it does not prevent the user from exiting the market even when the entry gate is reverting.
+   109	/// @dev The liquidator gate can prevent the user from liquidating borrowers in the market (and realizing bad debt).
+   110	///
+   111	/// TOKEN SAFETY REQUIREMENTS
+   112	/// @dev List of assumptions on tokens that guarantee that Midnight behaves as expected:
+   113	/// - It should be ERC-20 compliant, except that it can omit return values on transfer and transferFrom. In particular, it should not revert because a transfer is no-op.
+   114	/// - Midnight's balance of the token should only decrease on transfer and transferFrom.
+   115	/// - It should not re-enter Midnight on transfer nor transferFrom.
+   116	/// - Midnight must send/receive exactly the requested amount on transfers.
+   117	/// @dev See LIVENESS for liveness guarantees.
+   118	///
+   119	/// LIVENESS
+   120	/// @dev If an activated collateral oracle reverts on price, liquidate reverts.
+   121	/// @dev If the supplied collateral oracle reverts on price, the activation of that collateral through supplyCollateral reverts.
+   122	/// @dev If an activated collateral oracle reverts on price, isHealthy, withdrawCollateral and take revert when the user (seller for take) has non-zero debt.
+   123	/// @dev If the liquidated collateral oracle returns 0 on price, liquidate with repaid input reverts.
+   124	/// @dev If an activated collateral oracle returns a price such that the user's collateral quoted in loan token is greater than type(uint128).max, then liquidate, isHealthy, withdrawCollateral when the borrower has debt, and take whenever the seller still has debt could revert.
+   125	/// @dev If enterGate.canIncreaseCredit reverts or returns false, take reverts if the buyer's credit increases.
+   126	/// @dev If enterGate.canIncreaseDebt reverts or returns false, take reverts if the seller's debt increases.
+   127	/// @dev If liquidatorGate.canLiquidate reverts or returns false, liquidate reverts.
+   128	/// @dev If a token pulled by Midnight reverts or returns false on transferFrom, take, repay, supplyCollateral, liquidate, and flashLoan repayment revert when they need to pull that token.
+   129	/// @dev If a token sent by Midnight reverts or returns false on transfer, withdraw, withdrawCollateral, fee claims, liquidate, and flashLoan revert when they need to send that token.
+   130	/// @dev If a callback reverts or returns something other than CALLBACK_SUCCESS, take, repay, liquidate, and flashLoan revert.
+   131	///
+   132	/// ROLES
+   133	/// @dev The configurator can set the configurator, fee setter, fee claimer, and tick spacing setter, as well as enable LLTV tiers and liquidation cursors.
+   134	/// @dev The fee setter can set the default and per-market settlement fee and continuous fee.
+   135	/// @dev The fee claimer can claim the settlement fee and continuous fee.
+   136	/// @dev When the claimer is set, the old claimer loses the unclaimed fees.
+   137	/// @dev The tick spacing setter can decrease the tick spacing of a market.
+   138	///
+   139	/// MISC
+   140	/// @dev No-ops are allowed.
+   141	/// @dev Zero checks are not systematically performed.
+   142	/// @dev NatSpec comments are included only when they bring clarity.
+   143	/// @dev credit, pendingFee, and lastLossFactor are not up to date. Use updatePositionView to get the up-to-date
+   144	/// values.
+   145	/// @dev The max amount of totalUnits, collateral, credit, continuousFeeCredit and debt is type(uint128).max (~1e38).
+   146	/// @dev Markets use their creation chainId, so after a chain fork two markets on different chains can have the same id.
+   147	/// @dev When selecting offers ("routing"), one should take into consideration the gas associated with their callbacks.
+   148	/// @dev Relies on the clz opcode (Osaka), on the mcopy, tload, and tstore opcodes (Cancun), and on the push0 opcode (Shanghai).
+   149	///
+   150	contract Midnight is IMidnight {
+   151	    using UtilsLib for uint256;
+   152	    using UtilsLib for uint128;
+   153	
+   154	    /// STORAGE ///
+   155	
+   156	    mapping(bytes32 id => mapping(address user => Position)) public position;
+   157	    mapping(bytes32 id => MarketState) public marketState;
+   158	    mapping(address user => mapping(bytes32 group => uint128)) public consumed;
+   159	    mapping(address authorizer => mapping(address authorized => bool)) public isAuthorized;
+   160	    mapping(address loanToken => uint16[7]) public defaultSettlementFeeCbp;
+   161	    mapping(address loanToken => uint32) public defaultContinuousFee;
+   162	    mapping(address token => uint256) public claimableSettlementFee;
+   163	    mapping(uint256 lltv => bool) public isLltvEnabled;
+   164	    mapping(uint256 liquidationCursor => bool) public isLiquidationCursorEnabled;
+   165	    address public configurator;
+   166	    address public feeSetter;
+   167	    address public feeClaimer;
+   168	    address public tickSpacingSetter;
+   169	
+   170	    /// CONSTRUCTOR ///
+   171	
+   172	    constructor() {
+   173	        configurator = msg.sender;
+   174	        emit EventsLib.Constructor(msg.sender);
+   175	    }
+   176	
+   177	    /// MULTICALL ///
+   178	
+   179	    function multicall(bytes[] calldata calls) external {
+   180	        for (uint256 i = 0; i < calls.length; i++) {
+   181	            (bool success, bytes memory returnData) = address(this).delegatecall(calls[i]);
+   182	            if (!success) {
+   183	                assembly ("memory-safe") {
+   184	                    revert(add(returnData, 0x20), mload(returnData))
+   185	                }
+   186	            }
+   187	        }
+   188	    }
+   189	
+   190	    /// ADMIN FUNCTIONS ///
+   191	
+   192	    function setConfigurator(address newConfigurator) external {
+   193	        require(msg.sender == configurator, OnlyConfigurator());
+   194	        configurator = newConfigurator;
+   195	        emit EventsLib.SetConfigurator(newConfigurator);
+   196	    }
+   197	
+   198	    function setFeeSetter(address newFeeSetter) external {
+   199	        require(msg.sender == configurator, OnlyConfigurator());
+   200	        feeSetter = newFeeSetter;
+   201	        emit EventsLib.SetFeeSetter(newFeeSetter);
+   202	    }
+   203	
+   204	    function setFeeClaimer(address newFeeClaimer) external {
+   205	        require(msg.sender == configurator, OnlyConfigurator());
+   206	        feeClaimer = newFeeClaimer;
+   207	        emit EventsLib.SetFeeClaimer(newFeeClaimer);
+   208	    }
+   209	
+   210	    function setTickSpacingSetter(address newTickSpacingSetter) external {
+   211	        require(msg.sender == configurator, OnlyConfigurator());
+   212	        tickSpacingSetter = newTickSpacingSetter;
+   213	        emit EventsLib.SetTickSpacingSetter(newTickSpacingSetter);
+   214	    }
+   215	
+   216	    /// @dev Enables a new LLTV tier. Tiers can only be enabled, never disabled.
+   217	    function enableLltv(uint256 lltv) external {
+   218	        require(msg.sender == configurator, OnlyConfigurator());
+   219	        require(lltv <= WAD, InvalidLltv());
+   220	        isLltvEnabled[lltv] = true;
+   221	        emit EventsLib.EnableLltv(lltv);
+   222	    }
+   223	
+   224	    /// @dev Enables a liquidationCursor for use at market creation. Liquidation cursors can only be enabled, never disabled. touchMarket checks the resulting maxLif for each market.
+   225	    /// @dev liquidationCursor is required to be strictly below WAD so that maxLif's denominator (WAD - liquidationCursor * (WAD - lltv) / WAD) stays positive for every enabled lltv.
+   226	    function enableLiquidationCursor(uint256 liquidationCursor) external {
+   227	        require(msg.sender == configurator, OnlyConfigurator());
+   228	        require(liquidationCursor < WAD, InvalidLiquidationCursor());
+   229	        isLiquidationCursorEnabled[liquidationCursor] = true;
+   230	        emit EventsLib.EnableLiquidationCursor(liquidationCursor);
+   231	    }
+   232	
+   233	    /// @dev Refines the tick spacing of a market. Cannot increase (more ticks become accessible).
+   234	    function setMarketTickSpacing(bytes32 id, uint256 newTickSpacing) external {
+   235	        require(msg.sender == tickSpacingSetter, OnlyTickSpacingSetter());
+   236	        require(marketState[id].tickSpacing > 0, MarketNotCreated());
+   237	        require(newTickSpacing > 0 && marketState[id].tickSpacing % newTickSpacing == 0, InvalidTickSpacing());
+   238	        // forge-lint: disable-next-line(unsafe-typecast) as newTickSpacing <= DEFAULT_TICK_SPACING < type(uint8).max
+   239	        marketState[id].tickSpacing = uint8(newTickSpacing);
+   240	        emit EventsLib.SetMarketTickSpacing(id, newTickSpacing);
+   241	    }
+   242	
+   243	    function setMarketSettlementFee(bytes32 id, uint256 index, uint256 newSettlementFee) external {
+   244	        MarketState storage _marketState = marketState[id];
+   245	        require(msg.sender == feeSetter, OnlyFeeSetter());
+   246	        require(index <= 6, InvalidFeeIndex());
+   247	        require(newSettlementFee <= maxSettlementFee(index), SettlementFeeAboveMax());
+   248	        require(newSettlementFee % CBP == 0, FeeNotMultipleOfFeeCbp());
+   249	        require(_marketState.tickSpacing > 0, MarketNotCreated());
+   250	        // forge-lint: disable-next-item(unsafe-typecast) as newSettlementFee <= maxSettlementFee <= uint16.max * CBP
+   251	        uint16 newSettlementFeeCbp = uint16(newSettlementFee / CBP);
+   252	        if (index == 0) _marketState.settlementFeeCbp0 = newSettlementFeeCbp;
+   253	        else if (index == 1) _marketState.settlementFeeCbp1 = newSettlementFeeCbp;
+   254	        else if (index == 2) _marketState.settlementFeeCbp2 = newSettlementFeeCbp;
+   255	        else if (index == 3) _marketState.settlementFeeCbp3 = newSettlementFeeCbp;
+   256	        else if (index == 4) _marketState.settlementFeeCbp4 = newSettlementFeeCbp;
+   257	        else if (index == 5) _marketState.settlementFeeCbp5 = newSettlementFeeCbp;
+   258	        else if (index == 6) _marketState.settlementFeeCbp6 = newSettlementFeeCbp;
+   259	        emit EventsLib.SetMarketSettlementFee(id, index, newSettlementFee);
+   260	    }
+   261	
+   262	    function setDefaultSettlementFee(address loanToken, uint256 index, uint256 newSettlementFee) external {
+   263	        require(msg.sender == feeSetter, OnlyFeeSetter());
+   264	        require(index <= 6, InvalidFeeIndex());
+   265	        require(newSettlementFee <= maxSettlementFee(index), SettlementFeeAboveMax());
+   266	        require(newSettlementFee % CBP == 0, FeeNotMultipleOfFeeCbp());
+   267	        // forge-lint: disable-next-item(unsafe-typecast) as newSettlementFee <= maxSettlementFee <= uint16.max * CBP
+   268	        defaultSettlementFeeCbp[loanToken][index] = uint16(newSettlementFee / CBP);
+   269	        emit EventsLib.SetDefaultSettlementFee(loanToken, index, newSettlementFee);
+   270	    }
+   271	
+   272	    function setMarketContinuousFee(bytes32 id, uint256 newContinuousFee) external {
+   273	        MarketState storage _marketState = marketState[id];
+   274	        require(msg.sender == feeSetter, OnlyFeeSetter());
+   275	        require(newContinuousFee <= MAX_CONTINUOUS_FEE, ContinuousFeeAboveMax());
+   276	        require(_marketState.tickSpacing > 0, MarketNotCreated());
+   277	        // forge-lint: disable-next-line(unsafe-typecast) as newContinuousFee <= MAX_CONTINUOUS_FEE < type(uint32).max
+   278	        _marketState.continuousFee = uint32(newContinuousFee);
+   279	        emit EventsLib.SetMarketContinuousFee(id, newContinuousFee);
+   280	    }
+   281	
+   282	    function setDefaultContinuousFee(address loanToken, uint256 newContinuousFee) external {
+   283	        require(msg.sender == feeSetter, OnlyFeeSetter());
+   284	        require(newContinuousFee <= MAX_CONTINUOUS_FEE, ContinuousFeeAboveMax());
+   285	        // forge-lint: disable-next-line(unsafe-typecast) as newContinuousFee <= MAX_CONTINUOUS_FEE < type(uint32).max
+   286	        defaultContinuousFee[loanToken] = uint32(newContinuousFee);
+   287	        emit EventsLib.SetDefaultContinuousFee(loanToken, newContinuousFee);
+   288	    }
+   289	
+   290	    function claimSettlementFee(address token, uint256 amount, address receiver) external {
+   291	        require(msg.sender == feeClaimer, OnlyFeeClaimer());
+   292	        claimableSettlementFee[token] -= amount;
+   293	        emit EventsLib.ClaimSettlementFee(msg.sender, token, amount, receiver);
+   294	        SafeTransferLib.safeTransfer(token, receiver, amount);
+   295	    }
+   296	
+   297	    function claimContinuousFee(Market memory market, uint256 amount, address receiver) external {
+   298	        bytes32 id = touchMarket(market);
+   299	        MarketState storage _marketState = marketState[id];
+   300	        require(msg.sender == feeClaimer, OnlyFeeClaimer());
+   301	
+   302	        _marketState.continuousFeeCredit -= UtilsLib.toUint128(amount);
+   303	        _marketState.totalUnits -= UtilsLib.toUint128(amount);
+   304	        _marketState.withdrawable -= UtilsLib.toUint128(amount);
+   305	
+   306	        emit EventsLib.ClaimContinuousFee(msg.sender, id, amount, receiver);
+   307	
+   308	        SafeTransferLib.safeTransfer(market.loanToken, receiver, amount);
+   309	    }
+   310	
+   311	    /// ENTRY-POINTS ///
+   312	
+   313	    /// @dev The taker might not get the price they expected if the settlement fee was just changed. A smart-contract can be used to perform atomic price checks.
+   314	    /// @dev Taking buy offers with price < settlement fee will revert.
+   315	    /// @dev In particular, if the settlement fee gets increased, it might implicitly cancel offers with very low price.
+   316	    /// @dev All sellerAssets are reachable with the units input, and all buyerAssets are reachable only if buyerPrice <= WAD.
+   317	    /// @dev The seller cannot be liquidated during the callbacks of a take.
+   318	    /// @dev When onSell is called, the onBuy callback may have changed the state of Midnight.
+   319	    /// @dev Returns buyerAssets and sellerAssets.
+   320	    function take(
+   321	        Offer memory offer,
+   322	        bytes memory ratifierData,
+   323	        uint256 units,
+   324	        address taker,
+   325	        address receiverIfTakerIsSeller,
+   326	        address takerCallback,
+   327	        bytes memory takerCallbackData
+   328	    ) external returns (uint256, uint256) {
+   329	        require(taker == msg.sender || isAuthorized[taker][msg.sender], TakerUnauthorized());
+   330	        bytes32 id = touchMarket(offer.market);
+   331	        MarketState storage _marketState = marketState[id];
+   332	        require(_marketState.lossFactor < type(uint128).max, MarketLossFactorMaxedOut());
+   333	        require((offer.maxAssets == 0) != (offer.maxUnits == 0), InvalidOfferCaps());
+   334	        require(_marketState.continuousFee <= offer.continuousFeeCap, ContinuousFeeAboveOfferCap());
+   335	        require(offer.tick % _marketState.tickSpacing == 0, TickNotAccessible());
+   336	        require(block.timestamp >= offer.start, OfferNotStarted());
+   337	        require(block.timestamp <= offer.expiry, OfferExpired());
+   338	        require(offer.maker != taker, SelfTake());
+   339	        require(
+   340	            offer.buy ? offer.receiverIfMakerIsSeller == address(0) : receiverIfTakerIsSeller == address(0),
+   341	            UnusedReceiverMustBeZero()
+   342	        );
+   343	        require(isAuthorized[offer.maker][offer.ratifier], RatifierUnauthorized());
+   344	        require(IRatifier(offer.ratifier).isRatified(offer, ratifierData, taker) == CALLBACK_SUCCESS, RatifierFailed());
+   345	
+   346	        uint256 offerPrice = TickLib.tickToPrice(offer.tick);
+   347	        uint256 timeToMaturity = UtilsLib.zeroFloorSub(offer.market.maturity, block.timestamp);
+   348	        uint256 _settlementFee = settlementFee(id, timeToMaturity);
+   349	        uint256 sellerPrice = offer.buy ? offerPrice - _settlementFee : offerPrice;
+   350	        uint256 buyerPrice = sellerPrice + _settlementFee;
+   351	        uint256 buyerAssets = offer.buy ? units.mulDivDown(buyerPrice, WAD) : units.mulDivUp(buyerPrice, WAD);
+   352	        uint256 sellerAssets = offer.buy ? units.mulDivDown(sellerPrice, WAD) : units.mulDivUp(sellerPrice, WAD);
+   353	
+   354	        uint256 newConsumed;
+   355	        if (offer.maxAssets > 0) {
+   356	            newConsumed = consumed[offer.maker][offer.group] + (offer.buy ? buyerAssets : sellerAssets);
+   357	            require(newConsumed <= offer.maxAssets, ConsumedAssets());
+   358	        } else {
+   359	            newConsumed = consumed[offer.maker][offer.group] + units;
+   360	            require(newConsumed <= offer.maxUnits, ConsumedUnits());
+   361	        }
+   362	
+   363	        (address buyer, address seller) = offer.buy ? (offer.maker, taker) : (taker, offer.maker);
+   364	        Position storage buyerPos = position[id][buyer];
+   365	        Position storage sellerPos = position[id][seller];
+   366	
+   367	        if (hasCredit(id, buyer) || units > buyerPos.debt) _updatePosition(offer.market, id, buyer);
+   368	        if (hasCredit(id, seller)) _updatePosition(offer.market, id, seller);
+   369	
+   370	        uint256 buyerCreditIncrease = UtilsLib.zeroFloorSub(units, buyerPos.debt);
+   371	        uint256 sellerCreditDecrease = UtilsLib.min(units, sellerPos.credit);
+   372	        uint256 sellerDebtIncrease = units - sellerCreditDecrease;
+   373	        uint128 buyerPendingFeeIncrease =
+   374	            UtilsLib.toUint128(buyerCreditIncrease.mulDivDown(_marketState.continuousFee * timeToMaturity, WAD));
+   375	        uint128 sellerPendingFeeDecrease = sellerPos.credit > 0
+   376	            ? UtilsLib.toUint128(sellerPos.pendingFee.mulDivUp(sellerCreditDecrease, sellerPos.credit))
+   377	            : 0;
+   378	
+   379	        require(block.timestamp <= offer.market.maturity || sellerDebtIncrease == 0, CannotIncreaseDebtPostMaturity());
+   380	        require(
+   381	            !offer.reduceOnly || (offer.buy ? buyerCreditIncrease == 0 : sellerDebtIncrease == 0),
+   382	            MakerCreditOrDebtIncreased()
+   383	        );
+   384	        require(
+   385	            offer.market.enterGate == address(0) || buyerCreditIncrease == 0
+   386	                || IEnterGate(offer.market.enterGate).canIncreaseCredit(buyer),
+   387	            BuyerGatedFromIncreasingCredit()
+   388	        );
+   389	        require(
+   390	            offer.market.enterGate == address(0) || sellerDebtIncrease == 0
+   391	                || IEnterGate(offer.market.enterGate).canIncreaseDebt(seller),
+   392	            SellerGatedFromIncreasingDebt()
+   393	        );
+   394	
+   395	        buyerPos.debt -= UtilsLib.toUint128(units - buyerCreditIncrease);
+   396	        buyerPos.pendingFee += buyerPendingFeeIncrease;
+   397	        buyerPos.credit += UtilsLib.toUint128(buyerCreditIncrease);
+   398	
+   399	        sellerPos.pendingFee -= sellerPendingFeeDecrease;
+   400	        sellerPos.credit -= UtilsLib.toUint128(sellerCreditDecrease);
+   401	        sellerPos.debt += UtilsLib.toUint128(sellerDebtIncrease);
+   402	
+   403	        _marketState.totalUnits =
+   404	            UtilsLib.toUint128(_marketState.totalUnits + buyerCreditIncrease - sellerCreditDecrease);
+   405	        claimableSettlementFee[offer.market.loanToken] += buyerAssets - sellerAssets;
+   406	
+   407	        // forge-lint: disable-next-item(unsafe-typecast) as newConsumed <= maxAssets or maxUnits.
+   408	        consumed[offer.maker][offer.group] = uint128(newConsumed);
+   409	
+   410	        address buyerCallback = offer.buy ? offer.callback : takerCallback;
+   411	        address sellerCallback = offer.buy ? takerCallback : offer.callback;
+   412	        address payer = buyerCallback != address(0) ? buyerCallback : (offer.buy ? buyer : msg.sender);
+   413	        address receiver = offer.buy ? receiverIfTakerIsSeller : offer.receiverIfMakerIsSeller;
+   414	
+   415	        emit EventsLib.Take(
+   416	            msg.sender,
+   417	            keccak256(abi.encode(offer)),
+   418	            id,
+   419	            offer.buy,
+   420	            offer.maker,
+   421	            offer.group,
+   422	            offer.ratifier,
+   423	            ratifierData,
+   424	            units,
+   425	            taker,
+   426	            buyerAssets,
+   427	            sellerAssets,
+   428	            newConsumed,
+   429	            buyerPendingFeeIncrease,
+   430	            sellerPendingFeeDecrease,
+   431	            // forge-lint: disable-next-line(unsafe-typecast)
+   432	            int256(buyerCreditIncrease) - int256(sellerCreditDecrease),
+   433	            receiver,
+   434	            payer
+   435	        );
+   436	
+   437	        bool wasLocked = UtilsLib.tExchange(LIQUIDATION_LOCK_SLOT, id, seller, true);
+   438	        if (buyerCallback != address(0)) {
+   439	            bytes memory buyerCallbackData = offer.buy ? offer.callbackData : takerCallbackData;
+   440	            require(
+   441	                IBuyCallback(buyerCallback)
+   442	                    .onBuy(id, offer.market, buyerAssets, units, buyerPendingFeeIncrease, buyer, buyerCallbackData)
+   443	                == CALLBACK_SUCCESS,
+   444	                WrongBuyCallbackReturnValue()
+   445	            );
+   446	        }
+   447	
+   448	        SafeTransferLib.safeTransferFrom(offer.market.loanToken, payer, address(this), buyerAssets - sellerAssets);
+   449	        SafeTransferLib.safeTransferFrom(offer.market.loanToken, payer, receiver, sellerAssets);
+   450	
+   451	        if (sellerCallback != address(0)) {
+   452	            bytes memory sellerCallbackData = offer.buy ? takerCallbackData : offer.callbackData;
+   453	            require(
+   454	                ISellCallback(sellerCallback)
+   455	                    .onSell(
+   456	                        id,
+   457	                        offer.market,
+   458	                        sellerAssets,
+   459	                        units,
+   460	                        sellerPendingFeeDecrease,
+   461	                        seller,
+   462	                        receiver,
+   463	                        sellerCallbackData
+   464	                    ) == CALLBACK_SUCCESS,
+   465	                WrongSellCallbackReturnValue()
+   466	            );
+   467	        }
+   468	        if (!wasLocked) UtilsLib.tExchange(LIQUIDATION_LOCK_SLOT, id, seller, false);
+   469	        require(liquidationLocked(id, seller) || isHealthy(offer.market, id, seller), SellerIsLiquidatable());
+   470	
+   471	        return (buyerAssets, sellerAssets);
+   472	    }
+   473	
+   474	    function withdraw(Market memory market, uint256 units, address onBehalf, address receiver) external {
+   475	        require(onBehalf == msg.sender || isAuthorized[onBehalf][msg.sender], Unauthorized());
+   476	        bytes32 id = touchMarket(market);
+   477	        MarketState storage _marketState = marketState[id];
+   478	        _updatePosition(market, id, onBehalf);
+   479	
+   480	        Position storage _position = position[id][onBehalf];
+   481	        uint128 pendingFeeDecrease;
+   482	        if (_position.credit > 0) {
+   483	            pendingFeeDecrease = UtilsLib.toUint128(_position.pendingFee.mulDivUp(units, _position.credit));
+   484	            _position.pendingFee -= pendingFeeDecrease;
+   485	        }
+   486	        _position.credit -= UtilsLib.toUint128(units);
+   487	        _marketState.withdrawable -= UtilsLib.toUint128(units);
+   488	        _marketState.totalUnits -= UtilsLib.toUint128(units);
+   489	
+   490	        emit EventsLib.Withdraw(msg.sender, id, units, onBehalf, receiver, pendingFeeDecrease);
+   491	
+   492	        SafeTransferLib.safeTransfer(market.loanToken, receiver, units);
+   493	    }
+   494	
+   495	    function repay(Market memory market, uint256 units, address onBehalf, address callback, bytes calldata data)
+   496	        external
+   497	    {
+   498	        require(onBehalf == msg.sender || isAuthorized[onBehalf][msg.sender], Unauthorized());
+   499	        bytes32 id = touchMarket(market);
+   500	
+   501	        position[id][onBehalf].debt -= UtilsLib.toUint128(units);
+   502	        marketState[id].withdrawable += UtilsLib.toUint128(units);
+   503	
+   504	        address payer = callback != address(0) ? callback : msg.sender;
+   505	        emit EventsLib.Repay(msg.sender, id, units, onBehalf, payer);
+   506	
+   507	        if (callback != address(0)) {
+   508	            require(
+   509	                IRepayCallback(callback).onRepay(id, market, units, onBehalf, data) == CALLBACK_SUCCESS,
+   510	                WrongRepayCallbackReturnValue()
+   511	            );
+   512	        }
+   513	        SafeTransferLib.safeTransferFrom(market.loanToken, payer, address(this), units);
+   514	    }
+   515	
+   516	    /// @dev This function checks authorization to prevent activated collateral poisoning.
+   517	    function supplyCollateral(Market memory market, uint256 collateralIndex, uint256 assets, address onBehalf)
+   518	        external
+   519	    {
+   520	        require(onBehalf == msg.sender || isAuthorized[onBehalf][msg.sender], Unauthorized());
+   521	        bytes32 id = touchMarket(market);
+   522	        address collateralToken = market.collateralParams[collateralIndex].token;
+   523	        Position storage _position = position[id][onBehalf];
+   524	        uint256 oldCollateral = _position.collateral[collateralIndex];
+   525	
+   526	        if (oldCollateral == 0 && assets > 0) {
+   527	            // Calling the oracle prevents activating a collateral whose oracle is reverting.
+   528	            IOracle(market.collateralParams[collateralIndex].oracle).price();
+   529	            uint128 newCollateralBitmap = _position.collateralBitmap.setBit(collateralIndex);
+   530	            _position.collateralBitmap = newCollateralBitmap;
+   531	            require(
+   532	                UtilsLib.countBits(newCollateralBitmap) <= MAX_COLLATERALS_PER_BORROWER, TooManyActivatedCollaterals()
+   533	            );
+   534	        }
+   535	
+   536	        _position.collateral[collateralIndex] = UtilsLib.toUint128(oldCollateral + assets);
+   537	
+   538	        emit EventsLib.SupplyCollateral(msg.sender, id, collateralToken, assets, onBehalf);
+   539	
+   540	        SafeTransferLib.safeTransferFrom(collateralToken, msg.sender, address(this), assets);
+   541	    }
+   542	
+   543	    /// @dev This function does not call any oracle if the borrower has no debt.
+   544	    function withdrawCollateral(
+   545	        Market memory market,
+   546	        uint256 collateralIndex,
+   547	        uint256 assets,
+   548	        address onBehalf,
+   549	        address receiver
+   550	    ) external {
+   551	        require(onBehalf == msg.sender || isAuthorized[onBehalf][msg.sender], Unauthorized());
+   552	        bytes32 id = touchMarket(market);
+   553	        address collateralToken = market.collateralParams[collateralIndex].token;
+   554	
+   555	        Position storage _position = position[id][onBehalf];
+   556	        uint256 newCollateral = _position.collateral[collateralIndex] - assets;
+   557	        _position.collateral[collateralIndex] = UtilsLib.toUint128(newCollateral);
+   558	
+   559	        if (newCollateral == 0 && assets > 0) {
+   560	            _position.collateralBitmap = _position.collateralBitmap.clearBit(collateralIndex);
+   561	        }
+   562	
+   563	        require(isHealthy(market, id, onBehalf), UnhealthyBorrower());
+   564	
+   565	        emit EventsLib.WithdrawCollateral(msg.sender, id, collateralToken, assets, onBehalf, receiver);
+   566	
+   567	        SafeTransferLib.safeTransfer(collateralToken, receiver, assets);
+   568	    }
+   569	
+   570	    /// @dev See LIQUIDATIONS section for more details.
+   571	    /// @dev At least one of seizedAssets or repaidUnits should be equal to zero.
+   572	    /// @dev Passing both 0 for seizedAssets and repaidUnits allows to realize bad debt with 0 token transferred.
+   573	    /// @dev Liquidations with both 0 for seizedAssets and repaidUnits can be done with a collateral that is not activated.
+   574	    /// @dev Returns the seized assets and the repaid units.
+   575	    function liquidate(
+   576	        Market calldata market,
+   577	        uint256 collateralIndex,
+   578	        uint256 seizedAssets,
+   579	        uint256 repaidUnits,
+   580	        address borrower,
+   581	        bool postMaturityMode,
+   582	        address receiver,
+   583	        address callback,
+   584	        bytes calldata data
+   585	    ) external returns (uint256, uint256) {
+   586	        bytes32 id = touchMarket(market);
+   587	        MarketState storage _marketState = marketState[id];
+   588	        Position storage _position = position[id][borrower];
+   589	        require(repaidUnits == 0 || seizedAssets == 0, InconsistentInput());
+   590	        require(_position.debt > 0, NotBorrower()); // to avoid no-op liquidations of non borrower positions.
+   591	        require(
+   592	            market.liquidatorGate == address(0) || ILiquidatorGate(market.liquidatorGate).canLiquidate(msg.sender),
+   593	            LiquidatorGatedFromLiquidating()
+   594	        );
+   595	
+   596	        uint256 maxDebt;
+   597	        uint256 liquidatedCollatPrice;
+   598	        uint256 originalDebt = _position.debt;
+   599	        uint256 badDebt = originalDebt;
+   600	        uint128 _collateralBitmap = _position.collateralBitmap;
+   601	        while (_collateralBitmap != 0) {
+   602	            uint256 i = UtilsLib.msb(_collateralBitmap);
+   603	            CollateralParams memory _collateralParam = market.collateralParams[i];
+   604	            uint256 price = IOracle(_collateralParam.oracle).price();
+   605	            if (i == collateralIndex) liquidatedCollatPrice = price;
+   606	            uint256 _collateral = _position.collateral[i];
+   607	            maxDebt += _collateral.mulDivDown(price, ORACLE_PRICE_SCALE).mulDivDown(_collateralParam.lltv, WAD);
+   608	            badDebt = badDebt.zeroFloorSub(
+   609	                _collateral.mulDivUp(price, ORACLE_PRICE_SCALE)
+   610	                    .mulDivUp(WAD, maxLif(_collateralParam.lltv, _collateralParam.liquidationCursor))
+   611	            );
+   612	            _collateralBitmap = _collateralBitmap.clearBit(i);
+   613	        }
+   614	
+   615	        require(
+   616	            !liquidationLocked(id, borrower)
+   617	                && (postMaturityMode ? block.timestamp > market.maturity : originalDebt > maxDebt),
+   618	            NotLiquidatable()
+   619	        );
+   620	
+   621	        if (badDebt > 0) {
+   622	            // forge-lint: disable-next-item(unsafe-typecast) as badDebt <= _position.debt
+   623	            _position.debt -= uint128(badDebt);
+   624	            uint256 _totalUnits = _marketState.totalUnits;
+   625	            uint256 _lossFactor = _marketState.lossFactor;
+   626	            _marketState.lossFactor = UtilsLib.toUint128(
+   627	                type(uint128).max - (type(uint128).max - _lossFactor).mulDivDown(_totalUnits - badDebt, _totalUnits)
+   628	            );
+   629	            _marketState.totalUnits -= UtilsLib.toUint128(badDebt);
+   630	            _marketState.continuousFeeCredit = _lossFactor < type(uint128).max
+   631	                ? UtilsLib.toUint128(
+   632	                    _marketState.continuousFeeCredit
+   633	                        .mulDivDown(type(uint128).max - _marketState.lossFactor, type(uint128).max - _lossFactor)
+   634	                )
+   635	                : 0;
+   636	        }
+   637	
+   638	        if (repaidUnits > 0 || seizedAssets > 0) {
+   639	            uint256 lltv = market.collateralParams[collateralIndex].lltv;
+   640	            uint256 _maxLif = maxLif(lltv, market.collateralParams[collateralIndex].liquidationCursor);
+   641	            uint256 lif = postMaturityMode
+   642	                ? UtilsLib.min(_maxLif, WAD + (_maxLif - WAD) * (block.timestamp - market.maturity) / TIME_TO_MAX_LIF)
+   643	                : _maxLif;
+   644	
+   645	            if (seizedAssets > 0) {
+   646	                repaidUnits = seizedAssets.mulDivUp(liquidatedCollatPrice, ORACLE_PRICE_SCALE).mulDivUp(WAD, lif);
+   647	            } else {
+   648	                seizedAssets = repaidUnits.mulDivDown(lif, WAD).mulDivDown(ORACLE_PRICE_SCALE, liquidatedCollatPrice);
+   649	            }
+   650	
+   651	            if (!postMaturityMode && lltv < WAD) {
+   652	                // Note that debt >= maxDebt in this branch.
+   653	                // For lltv == WAD, the RCF is inactive (see LIQUIDATIONS).
+   654	                // For lltv < WAD, maxLif * lltv <= 0.999 * WAD * WAD is enforced at market creation.
+   655	                uint256 maxRepaid = (_position.debt - maxDebt).mulDivUp(WAD * WAD, WAD * WAD - lif * lltv);
+   656	                require(
+   657	                    repaidUnits <= maxRepaid
+   658	                        || _position.collateral[collateralIndex].mulDivDown(liquidatedCollatPrice, ORACLE_PRICE_SCALE)
+   659	                            .mulDivDown(WAD, lif)
+   660	                            .zeroFloorSub(maxRepaid) < market.rcfThreshold,
+   661	                    RecoveryCloseFactorConditionsViolated()
+   662	                );
+   663	            }
+   664	
+   665	            uint128 newCollateral = _position.collateral[collateralIndex] - UtilsLib.toUint128(seizedAssets);
+   666	            _position.collateral[collateralIndex] = newCollateral;
+   667	            if (newCollateral == 0 && seizedAssets > 0) {
+   668	                _position.collateralBitmap = _position.collateralBitmap.clearBit(collateralIndex);
+   669	            }
+   670	            _marketState.withdrawable += UtilsLib.toUint128(repaidUnits);
+   671	            _position.debt -= UtilsLib.toUint128(repaidUnits);
+   672	        }
+   673	
+   674	        address payer = callback != address(0) ? callback : msg.sender;
+   675	
+   676	        emit EventsLib.Liquidate(
+   677	            msg.sender,
+   678	            id,
+   679	            market.collateralParams[collateralIndex].token,
+   680	            seizedAssets,
+   681	            repaidUnits,
+   682	            borrower,
+   683	            postMaturityMode,
+   684	            receiver,
+   685	            payer,
+   686	            badDebt,
+   687	            _marketState.lossFactor,
+   688	            _marketState.continuousFeeCredit
+   689	        );
+   690	
+   691	        SafeTransferLib.safeTransfer(market.collateralParams[collateralIndex].token, receiver, seizedAssets);
+   692	
+   693	        if (callback != address(0)) {
+   694	            require(
+   695	                ILiquidateCallback(callback)
+   696	                    .onLiquidate(
+   697	                        msg.sender,
+   698	                        id,
+   699	                        market,
+   700	                        collateralIndex,
+   701	                        seizedAssets,
+   702	                        repaidUnits,
+   703	                        borrower,
+   704	                        receiver,
+   705	                        data,
+   706	                        badDebt
+   707	                    ) == CALLBACK_SUCCESS,
+   708	                WrongLiquidateCallbackReturnValue()
+   709	            );
+   710	        }
+   711	
+   712	        SafeTransferLib.safeTransferFrom(market.loanToken, payer, address(this), repaidUnits);
+   713	
+   714	        return (seizedAssets, repaidUnits);
+   715	    }
+   716	
+   717	    /// @dev Passing type(uint128).max cancels all offers in the group (and never reverts).
+   718	    function setConsumed(bytes32 group, uint128 amount, address onBehalf) external {
+   719	        require(onBehalf == msg.sender || isAuthorized[onBehalf][msg.sender], Unauthorized());
+   720	        require(amount >= consumed[onBehalf][group], AlreadyConsumed());
+   721	        consumed[onBehalf][group] = amount;
+   722	        emit EventsLib.SetConsumed(msg.sender, group, amount, onBehalf);
+   723	    }
+   724	
+   725	    /// @dev See AUTHORIZATIONS section above.
+   726	    function setIsAuthorized(address authorized, bool newIsAuthorized, address onBehalf) external {
+   727	        require(onBehalf == msg.sender || isAuthorized[onBehalf][msg.sender], Unauthorized());
+   728	        isAuthorized[onBehalf][authorized] = newIsAuthorized;
+   729	        emit EventsLib.SetIsAuthorized(msg.sender, authorized, newIsAuthorized, onBehalf);
+   730	    }
+   731	
+   732	    function flashLoan(address[] calldata tokens, uint256[] calldata assets, address callback, bytes calldata data)
+   733	        external
+   734	    {
+   735	        require(tokens.length == assets.length, InconsistentInput());
+   736	        emit EventsLib.FlashLoan(msg.sender, tokens, assets, callback);
+   737	        for (uint256 i = 0; i < tokens.length; i++) {
+   738	            SafeTransferLib.safeTransfer(tokens[i], callback, assets[i]);
+   739	        }
+   740	        require(
+   741	            IFlashLoanCallback(callback).onFlashLoan(msg.sender, tokens, assets, data) == CALLBACK_SUCCESS,
+   742	            WrongFlashLoanCallbackReturnValue()
+   743	        );
+   744	        for (uint256 i = 0; i < tokens.length; i++) {
+   745	            SafeTransferLib.safeTransferFrom(tokens[i], callback, address(this), assets[i]);
+   746	        }
+   747	    }
+   748	
+   749	    /// @dev Returns the market id and creates the market if it doesn't exist yet.
+   750	    function touchMarket(Market memory market) public returns (bytes32) {
+   751	        bytes32 id = IdLib.toId(market);
+   752	        if (marketState[id].tickSpacing == 0) {
+   753	            require(market.chainId == block.chainid, InvalidChainId());
+   754	            require(market.midnight == address(this), InvalidMidnight());
+   755	            require(market.maturity <= block.timestamp + 100 * 365 days, MaturityTooFar());
+   756	            require(market.collateralParams.length > 0, NoCollateralParams());
+   757	            require(market.collateralParams.length <= MAX_COLLATERALS, TooManyCollateralParams());
+   758	            address previousCollateralToken;
+   759	            for (uint256 i = 0; i < market.collateralParams.length; i++) {
+   760	                address collateralToken = market.collateralParams[i].token;
+   761	                require(collateralToken > previousCollateralToken, CollateralParamsNotSorted());
+   762	                uint256 lltv = market.collateralParams[i].lltv;
+   763	                require(isLltvEnabled[lltv], LltvNotEnabled());
+   764	                uint256 liquidationCursor = market.collateralParams[i].liquidationCursor;
+   765	                require(isLiquidationCursorEnabled[liquidationCursor], LiquidationCursorNotEnabled());
+   766	                uint256 _maxLif = maxLif(lltv, liquidationCursor);
+   767	                require(_maxLif <= 2 * WAD, InvalidMaxLif());
+   768	                require(lltv == WAD || lltv * _maxLif <= 0.999 ether * WAD, MaxLifTooHigh());
+   769	                previousCollateralToken = collateralToken;
+   770	            }
+   771	
+   772	            MarketState storage _marketState = marketState[id];
+   773	            _marketState.tickSpacing = DEFAULT_TICK_SPACING;
+   774	            uint16[7] memory _defaultSettlementFeeCbp = defaultSettlementFeeCbp[market.loanToken];
+   775	            _marketState.settlementFeeCbp0 = _defaultSettlementFeeCbp[0];
+   776	            _marketState.settlementFeeCbp1 = _defaultSettlementFeeCbp[1];
+   777	            _marketState.settlementFeeCbp2 = _defaultSettlementFeeCbp[2];
+   778	            _marketState.settlementFeeCbp3 = _defaultSettlementFeeCbp[3];
+   779	            _marketState.settlementFeeCbp4 = _defaultSettlementFeeCbp[4];
+   780	            _marketState.settlementFeeCbp5 = _defaultSettlementFeeCbp[5];
+   781	            _marketState.settlementFeeCbp6 = _defaultSettlementFeeCbp[6];
+   782	            _marketState.continuousFee = defaultContinuousFee[market.loanToken];
+   783	            IdLib.storeInCode(market);
+   784	
+   785	            emit EventsLib.MarketCreated(market, id);
+   786	        }
+   787	        return id;
+   788	    }
+   789	
+   790	    /// UPDATE POSITION ///
+   791	
+   792	    /// @dev Expects the id to correspond to the market's id.
+   793	    /// @dev Returns the new credit, new pending fee, and accrued fee after having updated the position.
+   794	    function updatePositionView(Market memory market, bytes32 id, address user)
+   795	        public
+   796	        view
+   797	        returns (uint128, uint128, uint128)
+   798	    {
+   799	        Position storage _position = position[id][user];
+   800	        uint128 _credit = _position.credit;
+   801	        uint128 _lastLossFactor = _position.lastLossFactor;
+   802	        uint256 postSlashCredit = _lastLossFactor < type(uint128).max
+   803	            ? _credit.mulDivDown(type(uint128).max - marketState[id].lossFactor, type(uint128).max - _lastLossFactor)
+   804	            : 0;
+   805	        uint128 _pendingFee = _position.pendingFee;
+   806	        uint256 postSlashPendingFee =
+   807	            _credit > 0 ? _pendingFee - _pendingFee.mulDivUp(_credit - postSlashCredit, _credit) : 0;
+   808	        uint256 accrualEnd = UtilsLib.min(block.timestamp, market.maturity);
+   809	        uint128 _lastAccrual = _position.lastAccrual;
+   810	        // forge-lint: disable-next-item(unsafe-typecast) as fee <= pending <= credit which are uint128 position fields
+   811	        uint128 fee = _lastAccrual < market.maturity
+   812	            ? uint128(postSlashPendingFee.mulDivDown(accrualEnd - _lastAccrual, market.maturity - _lastAccrual))
+   813	            : 0;
+   814	        // forge-lint: disable-next-item(unsafe-typecast) as credit and pending are <= uint128 position fields
+   815	        return (uint128(postSlashCredit) - fee, uint128(postSlashPendingFee) - fee, fee);
+   816	    }
+   817	
+   818	    /// @dev Slashes the position and accrues the continuous fee.
+   819	    /// @dev Returns the new credit, new pending fee, and accrued fee after having updated the position.
+   820	    function updatePosition(Market memory market, address user) external returns (uint128, uint128, uint128) {
+   821	        bytes32 id = touchMarket(market);
+   822	        return _updatePosition(market, id, user);
+   823	    }
+   824	
+   825	    /// @dev Expects the market to be touched.
+   826	    /// @dev Expects the id to correspond to the market's id.
+   827	    /// @dev Returns the new credit, new pending fee, and accrued fee after having updated the position.
+   828	    function _updatePosition(Market memory market, bytes32 id, address user)
+   829	        internal
+   830	        returns (uint128, uint128, uint128)
+   831	    {
+   832	        Position storage _position = position[id][user];
+   833	        (uint128 newCredit, uint128 newPendingFee, uint128 accruedFee) = updatePositionView(market, id, user);
+   834	
+   835	        uint128 creditDecrease = _position.credit - newCredit;
+   836	        uint128 pendingFeeDecrease = _position.pendingFee - newPendingFee;
+   837	
+   838	        _position.credit = newCredit;
+   839	        _position.lastLossFactor = marketState[id].lossFactor;
+   840	        _position.pendingFee = newPendingFee;
+   841	        // forge-lint: disable-next-item(unsafe-typecast) block.timestamp < 2**128.
+   842	        _position.lastAccrual = uint128(block.timestamp);
+   843	        marketState[id].continuousFeeCredit += UtilsLib.toUint128(accruedFee);
+   844	
+   845	        emit EventsLib.UpdatePosition(id, user, creditDecrease, pendingFeeDecrease, accruedFee);
+   846	
+   847	        return (newCredit, newPendingFee, accruedFee);
+   848	    }
+   849	
+   850	    /// HELPERS ///
+   851	
+   852	    /// @dev This function should be called with the id corresponding to the market.
+   853	    /// @dev This function does not call any oracle if debt is 0.
+   854	    /// @dev Expects the id to correspond to the market's id.
+   855	    function isHealthy(Market memory market, bytes32 id, address borrower) public view returns (bool) {
+   856	        Position storage _position = position[id][borrower];
+   857	        uint256 _debt = _position.debt;
+   858	        uint256 maxDebt;
+   859	        if (_debt > 0) {
+   860	            uint128 _collateralBitmap = _position.collateralBitmap;
+   861	            while (_collateralBitmap != 0) {
+   862	                uint256 i = UtilsLib.msb(_collateralBitmap);
+   863	                CollateralParams memory collateralParam = market.collateralParams[i];
+   864	                uint256 price = IOracle(collateralParam.oracle).price();
+   865	                maxDebt += _position.collateral[i]
+   866	                    .mulDivDown(price, ORACLE_PRICE_SCALE)
+   867	                    .mulDivDown(collateralParam.lltv, WAD);
+   868	                _collateralBitmap = _collateralBitmap.clearBit(i);
+   869	            }
+   870	        }
+   871	        return maxDebt >= _debt;
+   872	    }
+   873	
+   874	    /// @dev Returns the settlement fee using piecewise linear interpolation between breakpoints.
+   875	    function settlementFee(bytes32 id, uint256 timeToMaturity) public view returns (uint256) {
+   876	        MarketState storage _marketState = marketState[id];
+   877	        require(_marketState.tickSpacing > 0, MarketNotCreated());
+   878	
+   879	        if (timeToMaturity >= 360 days) return _marketState.settlementFeeCbp6 * CBP;
+   880	
+   881	        // forgefmt: disable-start
+   882	        (uint256 start, uint256 end, uint256 feeLower, uint256 feeUpper) =
+   883	            timeToMaturity < 1 days   ? (  0 days,   1 days, _marketState.settlementFeeCbp0 * CBP, _marketState.settlementFeeCbp1 * CBP) :
+   884	            timeToMaturity < 7 days   ? (  1 days,   7 days, _marketState.settlementFeeCbp1 * CBP, _marketState.settlementFeeCbp2 * CBP) :
+   885	            timeToMaturity < 30 days  ? (  7 days,  30 days, _marketState.settlementFeeCbp2 * CBP, _marketState.settlementFeeCbp3 * CBP) :
+   886	            timeToMaturity < 90 days  ? ( 30 days,  90 days, _marketState.settlementFeeCbp3 * CBP, _marketState.settlementFeeCbp4 * CBP) :
+   887	            timeToMaturity < 180 days ? ( 90 days, 180 days, _marketState.settlementFeeCbp4 * CBP, _marketState.settlementFeeCbp5 * CBP) :
+   888	                                        (180 days, 360 days, _marketState.settlementFeeCbp5 * CBP, _marketState.settlementFeeCbp6 * CBP);
+   889	        // forgefmt: disable-end
+   890	
+   891	        return (feeLower * (end - timeToMaturity) + feeUpper * (timeToMaturity - start)) / (end - start);
+   892	    }
+   893	
+   894	    function hasCredit(bytes32 id, address user) internal view returns (bool) {
+   895	        return position[id][user].credit > 0;
+   896	    }
+   897	
+   898	    /// @dev Reverts if the id is not a valid id of a touched market.
+   899	    /// @dev Returns the market corresponding to the given id.
+   900	    function toMarket(bytes32 id) external view returns (Market memory) {
+   901	        require(marketState[id].tickSpacing > 0, MarketNotCreated());
+   902	        address create2Address = address(uint160(uint256(id)));
+   903	        return abi.decode(create2Address.code, (Market));
+   904	    }
+   905	
+   906	    /// STORAGE GETTERS ///
+   907	
+   908	    function credit(bytes32 id, address user) external view returns (uint128) {
+   909	        return position[id][user].credit;
+   910	    }
+   911	
+   912	    function pendingFee(bytes32 id, address user) external view returns (uint128) {
+   913	        return position[id][user].pendingFee;
+   914	    }
+   915	
+   916	    function lastLossFactor(bytes32 id, address user) external view returns (uint128) {
+   917	        return position[id][user].lastLossFactor;
+   918	    }
+   919	
+   920	    function lastAccrual(bytes32 id, address user) external view returns (uint128) {
+   921	        return position[id][user].lastAccrual;
+   922	    }
+   923	
+   924	    function debt(bytes32 id, address user) external view returns (uint128) {
+   925	        return position[id][user].debt;
+   926	    }
+   927	
+   928	    function collateralBitmap(bytes32 id, address user) external view returns (uint128) {
+   929	        return position[id][user].collateralBitmap;
+   930	    }
+   931	
+   932	    function collateral(bytes32 id, address user, uint256 index) external view returns (uint128) {
+   933	        return position[id][user].collateral[index];
+   934	    }
+   935	
+   936	    function totalUnits(bytes32 id) external view returns (uint128) {
+   937	        return marketState[id].totalUnits;
+   938	    }
+   939	
+   940	    function lossFactor(bytes32 id) external view returns (uint128) {
+   941	        return marketState[id].lossFactor;
+   942	    }
+   943	
+   944	    function withdrawable(bytes32 id) external view returns (uint128) {
+   945	        return marketState[id].withdrawable;
+   946	    }
+   947	
+   948	    function continuousFeeCredit(bytes32 id) external view returns (uint128) {
+   949	        return marketState[id].continuousFeeCredit;
+   950	    }
+   951	
+   952	    /// @dev The settlement fee cbp values are 0 until the market is created, then set to the default value.
+   953	    function settlementFeeCbps(bytes32 id) external view returns (uint16[7] memory) {
+   954	        return [
+   955	            marketState[id].settlementFeeCbp0,
+   956	            marketState[id].settlementFeeCbp1,
+   957	            marketState[id].settlementFeeCbp2,
+   958	            marketState[id].settlementFeeCbp3,
+   959	            marketState[id].settlementFeeCbp4,
+   960	            marketState[id].settlementFeeCbp5,
+   961	            marketState[id].settlementFeeCbp6
+   962	        ];
+   963	    }
+   964	
+   965	    /// @dev The continuous fee is 0 until the market is created, then set to the default value.
+   966	    function continuousFee(bytes32 id) external view returns (uint32) {
+   967	        return marketState[id].continuousFee;
+   968	    }
+   969	
+   970	    function tickSpacing(bytes32 id) external view returns (uint8) {
+   971	        return marketState[id].tickSpacing;
+   972	    }
+   973	
+   974	    function liquidationLocked(bytes32 id, address user) public view returns (bool) {
+   975	        return UtilsLib.tGet(LIQUIDATION_LOCK_SLOT, id, user);
+   976	    }
+   977	}

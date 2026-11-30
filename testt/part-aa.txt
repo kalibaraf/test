@@ -1,0 +1,1500 @@
+HEy ro so i am doig bouty hhuting so as you ca see here is A CONTEST LIVE on
+ncantina so as you ca nsee i wannted you to scan PROPERLY EVERYTING EVERY UG
+Morpho Midnight Adapter @Morpho Live Instructions Total reward
+
+$400,000
+
+Entry fee
+
+$30
+
+One-time, charged with your first submission. Waived for researchers with
+$1,000+ in lifetime rewards.
+
+Status
+
+Live
+
+Findings submitted
+
+207
+
+Start Date
+
+23 Nov 2026
+
+End Date
+
+3 Dec 2026
+
+KYC
+
+Required to join
+
+You need to accept the Competition Terms of Use in order to participate in this
+competition.
+
+KYC Completed successfully The Midnight Adapter lets a Morpho Vault V2 allocate
+assets into Midnight fixed-rate, fixed-maturity markets. It buys, sells and
+holds credit on behalf of the vault, and withdraws repaid assets back to the
+vault. The adapter uses the roles of its parent vault (curator, allocators and
+sentinels), and all contracts are immutable.
+
+Prize Distribution and Scoring Total Prize Pool: Up to $400,000 The total pot
+size depends on the highest severity of valid findings:
+
+If one or more valid Medium severity findings are found, the total pot size is
+$150,000. If one or more valid High severity findings are found, the total pot
+size is $400,000. $40,000 of the total prize pool is reserved for Low Severity &
+Informational findings. These reports are judged on quality, with researchers
+ranked 1st-10th for prize allocation.
+
+Scoring is described on the competition scoring page. Entry fee A one-time entry
+fee of $30 USDC is charged with your first finding submission in this
+competition. Additional submissions do not incur another fee. The fee is waived
+for researchers who have earned more than $1,000 in lifetime rewards on Cantina.
+The fee is refundable at Cantina's discretion. Submission Quality Review and
+verify every finding before submitting. Spam or unverified (including unchecked
+AI-generated) submissions are considered abuse and will result in a ban from the
+Cantina platform and forfeiture of all rewards in this competition.
+
+Severity Definition This competition uses Cantina's standard severity
+definitions. See the competition finding severity criteria.
+
+Documentation Midnight Adapter README NatSpec and in-code documentation /
+comments The Midnight Adapter directly interacts with the Midnight and Vault V2
+smart contracts. The code and documentation for these contracts can be found
+below.
+
+Vault V2:
+
+Vault V2 Vault V2 documentation Midnight:
+
+Midnight Midnight documentation Midnight whitepaper Scope repository:
+morpho-org/vault-v2 Commit: bbeda7b27ae80abcf070e0158cb8a31e87bb2286 Files /
+directories in scope: src/adapters/midnight MidnightAdapter.sol
+MidnightAdapterFactory.sol gates/IKRCompatibleEnterGate.sol
+gates/IKRCompatibleEnterGateFactory.sol gates/WhitelistEnterSubGate.sol
+gates/WhitelistEnterSubGateFactory.sol libraries/PackedDurationsLib.sol
+ratifiers/MidnightAdapterPriceRatifierV1.sol
+ratifiers/MidnightAdapterRateRatifierV1.sol Interfaces under interfaces/,
+gates/interfaces/ and ratifiers/interfaces/ Build Instructions See the
+repository README for build, setup, and testing instructions.
+
+Mandatory POC Rule The Mandatory POC Rule applies to this competition. All High
+and Medium findings require a valid coded POC before the end of the competition.
+Out of scope Previous security reports / audits Cantina - Midnight Adapter
+(draft, 2026-10-12) TrustSec - Midnight Adapter (draft, 2026-10-12) Expected
+behaviors such as trusted / untrusted roles Accepted risks Contact Us For any
+issues or concerns regarding this competition, please reach out to the Cantina
+core team through the Cantina Discord.morpho-org vault-v2 Public Go to file t T
+QGarchery QGarchery Merge pull request #1433 from
+morpho-org/devin/library-pragma-0-8-0 0c85353 · 20 hours ago NAME
+.GitHub/workflows Keep recursive checkout in Vault V2 CI 3 days ago Audits
+audits: mark Sherlock report as draft 4 days ago Certora Link to current
+MetaMorpho Certora models 3 days ago lib Merge origin/main into the OpenZeppelin
+cleanup branch 3 days ago src Use Solidity >=0.8.0 for libraries yesterday test
+Return settlement assets from MidnightAdapter.take 2 days ago .gitattributes
+Collapse non-spec test diffs on GitHub last month .gitignore fix: ci last year
+.gitmodules Merge origin/main into the OpenZeppelin cleanup branch 3 days ago
+AGENTS.md ci: harmonize 10k fuzz runs and drop forge-old summary job 4 days ago
+License chore: use standard GPLv2 license text 4 months ago LICENSE-MIT chore:
+license non-core files under MIT last month Makefile docs: instruction for
+faster testing last year Readme.md Merge pull request #1369 from
+morpho-org/devin/1794909732-readme-wording last week 3 days ago 4 days ago
+
+liquidity The allocator is responsible for ensuring that users can withdraw
+their assets at any time. This is done by managing the available idle liquidity
+and an optional liquidity adapter.
+
+Additionally, depositors can make use of the forceDeallocate function to
+withdraw from the vault if there are liquid markets, assuming that they are
+willing to pay the corresponding penalty. Indeed, the forceDeallocate function
+allows to move assets from an adapter to the vault's idle assets (meaning the
+vault token balance).
+
+When users withdraw assets, the idle assets are taken in priority. If there is
+not enough idle liquidity, liquidity is taken from the liquidity adapter. When
+defined, the liquidity adapter is also used to forward deposited funds.
+
+A typical liquidity adapter would allow deposits/withdrawals to go through a
+very liquid Morpho Blue market.
+
+Timelocks Curator configuration changes are all timelockable (except
+decreaseAbsoluteCap and decreaseRelativeCap), meaning that doing an action
+requires submitting it first, and only when the timelock has passed it can be
+executed (by anyone). This is useful notably to the non-custodial guarantees,
+but also in general if a curator wants to give guarantees about some
+configurations. increaseTimelock should be used carefully, because
+decreaseTimelock is function-dependent: decreasing the timelock of a function is
+timelocked by the timelock of the function itself.
+
+Also, a configuration can be abdicated, meaning that it won't be able to be set
+anymore, by calling abdicate.
+
+In-kind redemptions In-kind redemption is a mechanism that reduces the position
+of the user in the vault and increases their position in an underlying market.
+Exits through in-kind redemptions allow to exit the vault with the underlying
+position at any time, even when no underlying markets are liquid. Users can
+redeem in-kind thanks to the forceDeallocate function: flashloan liquidity,
+supply it to an adapter's market, and withdraw the liquidity through
+forceDeallocate before repaying the flashloan. With the Midnight adapter, the
+user instead buys the adapter's credit through forceDeallocate, at face value
+plus Midnight's settlement fee, then withdraws from the vault and repays the
+flashloan.
+
+A penalty for using forceDeallocate can be set per adapter, of up to 2%. This
+disincentivizes the manipulation of allocations, in particular of relative caps
+which are not checked on withdrawals. Midnight also charges its settlement fee
+for in-kind redemptions.
+
+Non-custodial guarantees Non-custodial guarantees come from in-kind redemptions
+and timelocks. These mechanisms ensure users that they can always withdraw their
+assets before any critical configuration change takes effect (if the right
+timelocks are not zero).
+
+gates Vaults V2 can use external gate contracts to control share transfer, vault
+asset deposit, and vault asset withdrawal. If a gate is not set, its
+corresponding operations are not restricted.
+
+Four gates are defined:
+
+Receive shares gate (receiveSharesGate): Controls the permission to receive
+shares. Send shares gate (sendSharesGate): Controls the permission to send
+shares. Receive assets Gate (receiveAssetsGate): Controls permissions related to
+receiving assets. Send assets Gate (sendAssetsGate): Controls permissions
+related to sending assets. See WhitelistSendAssetsGate which gives one possible
+implementation of the Send assets Gate.
+
+Max rate The vault's share price will not increase faster than the allocator-set
+maxRate. This can be useful to stabilize the distributed rate, or build a buffer
+to be able to absorb losses.
+
+Fees VaultV2 depositors are charged with a performance fee, which is a cut on
+interest (capped at 50%), and a management fee (capped at 5%/year), which is a
+cut on principal. Each fee goes to its respective recipient set by the curator.
+
+Roles Owner: The owner's role is to set the curator and sentinels. It can also
+set the name and symbol of the vault. Only one address can have this role.
+
+Curator: The curator's role is to configure the vault. They can enable and
+disable adapters and an optional adapter registry, configure risk limits by
+setting absolute and relative caps, set the gates, The allocators, The
+timelocks, The Fees and the fee recipients. All actions are timelockable except
+decreasing absolute and relative caps. Only one address can have this role.
+
+Allocator(s): The allocators' role is to handle the vault's allocation in and
+out of underlying markets (with the enabled adapters, and within the caps set by
+the curator). They also set the liquidity adapter and max rate. Their
+allocations notably determine the vault's performance and liquidity.
+
+Sentinel(s): The sentinel role can be used to be able to derisk quickly a vault.
+They are able to revoke pending actions, deallocate funds to idle and decrease
+caps.
+
+ERC-4626 compliance Vault V2 is ERC-4626 and ERC-2612 compliant.
+
+warning
+
+The vault has a non-conventional behaviour on max functions (maxDeposit,
+maxMint, maxWithdraw, maxRedeem): they always return zero.
+
+Developers Compilation, testing and formatting with Forge. Peripheral contracts
+are available in src/periphery.
+
+Formal verification of Vault V2 is done with the Certora Prover. See the Certora
+README for the full list of verified properties and the modeling assumptions
+they rely on.
+
+Audits All audits are stored in the Audits' Folder.
+
+License src/VaultV2.sol and src/VaultV2Factory.sol are under GPL-2.0-or-later
+(See LICENSE); all other files are under MIT (See LICENSE-MIT).inkpc: cd bounty/
+abdullah@beelinkpc:/bounty git clone https://github.com/morpho-org/vault-v2.git
+Cloning into 'vault-v2'... remote: Enumerating objects: 37671, done. remote:
+Counting objects: 100% (696/696), done. remote: Compressing objects: 100%
+(287/287), done. remote: Total 37671 (delta 599), reused 445 (delta 407),
+pack-reused 36975 (from 3) Receiving objects: 100% (37671/37671), 17.59 MiB
+| 1.76 MiB/s, done. Resolving deltas: 100% (30843/30843), done.
+abdullah@beelinkpc:/bounty cd vault-v2/ abdullah@beelinkpc:/bounty/vault-v2 tree
+. ├── AGENTS.md ├── LICENSE ├── LICENSE-MIT ├── Makefile ├── README.md ├──
+audits │   ├── 2025-05-19-spearbit.pdf │   ├── 2025-07-15-competition.pdf │  
+├── 2025-07-15-zellic.pdf │   ├── 2025-08-11-spearbit.pdf │  
+├── 2025-09-15-blackthorn.pdf │   ├── 2025-09-15-chainsecurity.pdf │  
+├── 2025-09-15-spearbit.pdf │   ├── 2025-12-04-fee-wrapper-spearbit.pdf
+│   ├── 2025-12-04-market-v1-adapter-v2-blackthorn.pdf │  
+├── 2025-12-04-market-v1-adapter-v2-certora.pdf │  
+├── 2025-12-04-market-v1-adapter-v2-spearbit.pdf │  
+├── 2025-12-04-vault-v1-adapter-arbitrary-erc4626-spearbit.pdf │  
+├── 2026-07-08-gates-blackthorn.pdf │  
+├── 2026-08-13-blue-public-allocator-blackthorn.pdf │  
+├── 2026-08-13-blue-public-allocator-spearbit.pdf │  
+├── 2026-10-12-midnight-adapter-cantina-draft.pdf │  
+├── 2026-10-12-midnight-adapter-sherlock-draft.pdf │  
+└── 2026-10-12-midnight-adapter-trustsec-draft.pdf ├── certora │   ├──
+README.md │   ├── confs │   │   ├── AbdicatedFunctions.conf │   │   ├──
+AccrueInterestFirst.conf │   │   ├── AccrueInterestReverts.conf │   │   ├──
+AccrueInterestWrites.conf │   │   ├── AllocateDeallocateInputValidation.conf │  
+│   ├── AllocateDeallocateReverts.conf │   │   ├──
+AllocationMorphoMarketV1AdapterV2.conf │   │   ├──
+AllocationMorphoVaultV1Adapter.conf │   │   ├── AllocationVaultV2.conf │   │  
+├── AllocationsHierarchy.conf │   │   ├──
+CanPutExpectedSupplyAssetsToZero.conf │   │   ├──
+ChangesMorphoMarketV1AdapterV2.conf │   │   ├── ChangesMorphoVaultV1Adapter.conf
+│   │   ├── EarliestTime.conf │   │   ├── EntrypointEquivalence.conf │   │   ├──
+ExchangeRate.conf │   │   ├── ForceDeallocate.conf │   │   ├──
+ForceRemoveMidnightAdapter.conf │   │   ├── Gates.conf │   │   ├──
+IdsMorphoMarketV1AdapterV2.conf │   │   ├── IdsMorphoVaultV1Adapter.conf │   │  
+├── Immutability.conf │   │   ├── Invariants.conf │   │   ├── Liveness.conf │  
+│   ├── LivenessMidnightAdapter.conf │   │   ├── MarketIds.conf │   │   ├──
+MarketIdsMidnightAdapter.conf │   │   ├── NetCreditMidnightAdapter.conf │   │  
+├── OwnerSafety.conf │   │   ├── PreviewFunctions.conf │   │   ├──
+RatesMidnightAdapter.conf │   │   ├── Reentrancy.conf │   │   ├──
+ReentrancyMidnightAdapter.conf │   │   ├── ReentrancyView.conf │   │   ├──
+ReentrancyViewMidnightAdapter.conf │   │   ├── RelativeCaps.conf │   │   ├──
+RemoveMarketLiveness.conf │   │   ├── Reverts.conf │   │   ├── RoundTrip.conf
+│   │   ├── SentinelLiveness.conf │   │   ├──
+SentinelLivenessDeallocateMarketV1.conf │   │   ├──
+SentinelLivenessDeallocateVaultV1.conf │   │   ├── SettledAllocations.conf │  
+│   ├── SkimMorphoMarketV1AdapterV2.conf │   │   ├──
+SkimMorphoVaultV1Adapter.conf │   │   ├── TokensMorphoMarketV1AdapterV2.conf │  
+│   ├── TokensMorphoVaultV1Adapter.conf │   │   ├── TokensNoAdapter.conf │   │  
+├── TotalAssetsChange.conf │   │   └── TotalAssetsIsUpToDate.conf │   ├──
+helpers │   │   ├── ERC20Helper.sol │   │   ├── EarliestTime.sol │   │   ├──
+RevertCondition.sol │   │   ├── UtilityAdapters.spec │   │   ├──
+UtilityVault.spec │   │   └── Utils.sol │   └── specs │   ├──
+AbdicatedFunctions.spec │   ├── AccrueInterestFirst.spec │   ├──
+AccrueInterestReverts.spec │   ├── AccrueInterestWrites.spec │   ├──
+AllocateDeallocateInputValidation.spec │   ├── AllocateDeallocateReverts.spec
+│   ├── AllocationMorphoMarketV1AdapterV2.spec │   ├──
+AllocationMorphoVaultV1Adapter.spec │   ├── AllocationVaultV2.spec │   ├──
+AllocationsHierarchy.spec │   ├── CanPutExpectedSupplyAssetsToZero.spec │   ├──
+ChangesMorphoMarketV1AdapterV2.spec │   ├── ChangesMorphoVaultV1Adapter.spec │  
+├── EarliestTime.spec │   ├── EntrypointEquivalence.spec │   ├──
+ExchangeRate.spec │   ├── ForceDeallocate.spec │   ├──
+ForceRemoveMidnightAdapter.spec │   ├── Gates.spec │   ├──
+IdsMorphoMarketV1AdapterV2.spec │   ├── IdsMorphoVaultV1Adapter.spec │   ├──
+Immutability.spec │   ├── Invariants.spec │   ├── Liveness.spec │   ├──
+LivenessMidnightAdapter.spec │   ├── MarketIds.spec │   ├──
+MarketIdsMidnightAdapter.spec │   ├── NetCreditMidnightAdapter.spec │   ├──
+OwnerSafety.spec │   ├── PreviewFunctions.spec │   ├── RatesMidnightAdapter.spec
+│   ├── Reentrancy.spec │   ├── ReentrancyMidnightAdapter.spec │   ├──
+ReentrancyView.spec │   ├── ReentrancyViewMidnightAdapter.spec │   ├──
+RelativeCaps.spec │   ├── RemoveMarketLiveness.spec │   ├── Reverts.spec │   ├──
+RoundTrip.spec │   ├── SentinelLiveness.spec │   ├──
+SentinelLivenessDeallocateMarketV1.spec │   ├──
+SentinelLivenessDeallocateVaultV1.spec │   ├── SettledAllocations.spec │   ├──
+SkimMorphoMarketV1AdapterV2.spec │   ├── SkimMorphoVaultV1Adapter.spec │   ├──
+TokensMorphoMarketV1AdapterV2.spec │   ├── TokensMorphoVaultV1Adapter.spec │  
+├── TokensNoAdapter.spec │   ├── TotalAssetsChange.spec │   └──
+TotalAssetsIsUpToDate.spec ├── foundry.lock ├── foundry.toml ├── lib │   ├──
+forge-std │   ├── metamorpho │   ├── midnight │   └── morpho-blue ├── src │  
+├── VaultV2.sol │   ├── VaultV2Factory.sol │   ├── adapters │   │   ├──
+MorphoMarketV1AdapterV2.sol │   │   ├── MorphoMarketV1AdapterV2Factory.sol │  
+│   ├── MorphoVaultV1Adapter.sol │   │   ├── MorphoVaultV1AdapterFactory.sol
+│   │   ├── interfaces │   │   │   ├── IMorphoMarketV1AdapterV2.sol │   │  
+│   ├── IMorphoMarketV1AdapterV2Factory.sol │   │   │   ├──
+IMorphoVaultV1Adapter.sol │   │   │   └── IMorphoVaultV1AdapterFactory.sol │  
+│   └── midnight │   │   ├── MidnightAdapter.sol │   │   ├──
+MidnightAdapterFactory.sol │   │   ├── README.md │   │   ├── gates │   │   │  
+├── IKRCompatibleEnterGate.sol │   │   │   ├──
+IKRCompatibleEnterGateFactory.sol │   │   │   ├── WhitelistEnterSubGate.sol │  
+│   │   ├── WhitelistEnterSubGateFactory.sol │   │   │   └── interfaces │   │  
+│   ├── IEnterGateFactory.sol │   │   │   ├── IEnterSubGate.sol │   │   │   ├──
+IIKRCompatibleEnterGate.sol │   │   │   ├── IIKRCompatibleEnterGateFactory.sol
+│   │   │   ├── IWhitelistEnterSubGate.sol │   │   │   └──
+IWhitelistEnterSubGateFactory.sol │   │   ├── interfaces │   │   │   ├──
+IMidnightAdapter.sol │   │   │   └── IMidnightAdapterFactory.sol │   │   ├──
+libraries │   │   │   └── PackedDurationsLib.sol │   │   └── ratifiers │   │  
+├── MidnightAdapterPriceRatifierV1.sol │   │   ├──
+MidnightAdapterRateRatifierV1.sol │   │   └── interfaces │   │   ├──
+IMidnightAdapterPriceRatifierV1.sol │   │   └──
+IMidnightAdapterRateRatifierV1.sol │   ├── interfaces │   │   ├── IAdapter.sol
+│   │   ├── IAdapterRegistry.sol │   │   ├── IERC20.sol │   │   ├──
+IERC2612.sol │   │   ├── IERC4626.sol │   │   ├── IGate.sol │   │   ├──
+IVaultV2.sol │   │   └── IVaultV2Factory.sol │   ├── libraries │   │   ├──
+ConstantsLib.sol │   │   ├── ErrorsLib.sol │   │   ├── EventsLib.sol │   │   ├──
+MathLib.sol │   │   └── SafeERC20Lib.sol │   └── periphery │   ├── README.md │  
+├── blue-public-allocator │   │   ├── BluePublicAllocator.sol │   │   └──
+interfaces │   │   └── IBluePublicAllocator.sol │   ├── gates │   │   ├──
+WhitelistReceiveSharesGate.sol │   │   ├── WhitelistSendAssetsGate.sol │   │  
+└── interfaces │   │   ├── IWhitelistReceiveSharesGate.sol │   │   └──
+IWhitelistSendAssetsGate.sol │   └── registries │   ├── MidnightRegistry.sol │  
+├── MorphoMarketV1RegistryV2.sol │   ├── MorphoVaultV1Registry.sol │   ├──
+RegistryList.sol │   └── interfaces │   ├── IMidnightRegistry.sol │   ├──
+IMorphoMarketV1RegistryV2.sol │   ├── IMorphoVaultV1Registry.sol │   └──
+IRegistryList.sol └── test ├── AccrueInterestTest.sol ├──
+AccruingFunctionsTest.sol ├── AllocateTest.sol ├── BaseTest.sol ├──
+ERC20Test.sol ├── ExchangeRateTest.sol ├── FactoryTest.sol ├──
+ForceDeallocateTest.sol ├── GateExampleTest.sol ├── GatingTest.sol ├──
+GettersTest.sol ├── LiquidityAdapterTest.sol ├── MainFunctionsTest.sol ├──
+MathTest.sol ├── MidnightAdapterGasTest.sol ├──
+MidnightAdapterRatifiersV1Test.sol ├── MidnightAdapterTest.sol ├──
+MorphoMarketV1AdapterV2Test.sol ├── MorphoVaultV1AdapterTest.sol ├──
+MulticallTest.sol ├── PackedDurationsLibTest.sol ├── PackingTest.sol ├──
+RealizeLossTest.sol ├── SafeERC20LibTest.sol ├── SettersTest.sol ├──
+ViewFunctionsTest.sol ├── examples │   └── GateExample.sol ├── imports │   ├──
+AdaptiveCurveIrmImport.sol │   ├── MetaMorphoImport.sol │   ├──
+MetaMorphoV1_1Import.sol │   ├── MidnightImport.sol │   └── MorphoImport.sol ├──
+integration │   ├── MidnightAdapterIntegrationTest.sol │   ├──
+MorphoMarketV1IntegrationAllocationTest.sol │   ├──
+MorphoMarketV1IntegrationBadDebtTest.sol │   ├──
+MorphoMarketV1IntegrationBurnSharesTest.sol │   ├──
+MorphoMarketV1IntegrationDepositTest.sol │   ├──
+MorphoMarketV1IntegrationIkrTest.sol │   ├──
+MorphoMarketV1IntegrationInterestTest.sol │   ├──
+MorphoMarketV1IntegrationTest.sol │   ├──
+MorphoMarketV1IntegrationWithdrawTest.sol │   ├──
+MorphoVaultV1IntegrationAllocationTest.sol │   ├──
+MorphoVaultV1IntegrationBadDebtTest.sol │   ├──
+MorphoVaultV1IntegrationDepositTest.sol │   ├──
+MorphoVaultV1IntegrationDonationTest.sol │   ├──
+MorphoVaultV1IntegrationIkrTest.sol │   ├──
+MorphoVaultV1IntegrationInterestTest.sol │   ├──
+MorphoVaultV1IntegrationTest.sol │   ├──
+MorphoVaultV1IntegrationWithdrawTest.sol │   ├──
+MorphoVaultV1_1IntegrationAllocationTest.sol │   ├──
+MorphoVaultV1_1IntegrationBadDebtTest.sol │   ├──
+MorphoVaultV1_1IntegrationDepositTest.sol │   ├──
+MorphoVaultV1_1IntegrationDonationTest.sol │   ├──
+MorphoVaultV1_1IntegrationIkrTest.sol │   ├──
+MorphoVaultV1_1IntegrationInterestTest.sol │   ├──
+MorphoVaultV1_1IntegrationTest.sol │   └──
+MorphoVaultV1_1IntegrationWithdrawTest.sol ├── mocks │   ├── AdapterMock.sol │  
+├── ERC20Mock.sol │   ├── ERC20NoReturnMock.sol │   ├── ERC20NoRevertMock.sol
+│   ├── ERC20RevertToZeroMock.sol │   ├── ERC20USDTMock.sol │   ├──
+ERC4626Mock.sol │   ├── EnterGateMock.sol │   ├── MidnightAdapterFactoryMock.sol
+│   ├── TokenMocks.sol │   └── VaultV2Mock.sol └── periphery ├──
+BluePublicAllocatorTest.sol ├── IKRCompatibleEnterGateFactoryTest.sol ├──
+IKRCompatibleEnterGateTest.sol ├── MidnightRegistryTest.sol ├──
+MorphoMarketV1RegistryV2Test.sol ├── MorphoVaultV1RegistryTest.sol ├──
+RegistryListTest.sol ├── WhitelistEnterSubGateFactoryTest.sol ├──
+WhitelistEnterSubGateTest.sol ├── WhitelistGatesIntegrationTest.sol ├──
+WhitelistReceiveSharesGateTest.sol └── WhitelistSendAssetsGateTest.sol
+
+36 directories, 270 files abdullah@beelinkpc:~/bounty/vault-v2$
+abdullah@beelinkpc:~/bounty/vault-v2$ cd ~/bounty/vault-v2
+git checkout bbeda7b27ae80abcf070e0158cb8a31e87bb2286
+git submodule update --init --recursive
+forge test --match-path "test/*Midnight*"
+Note: switching to 'bbeda7b27ae80abcf070e0158cb8a31e87bb2286'.
+
+You are in 'detached HEAD' state. You can look around, make experimental
+changes and commit them, and you can discard any commits you make in this
+state without impacting any branches by switching back to a branch.
+
+If you want to create a new branch to retain commits you create, you may
+do so (now or later) by using -c with the switch command. Example:
+
+  git switch -c <new-branch-name>
+
+Or undo this operation with:
+
+  git switch -
+
+Turn off this advice by setting config variable advice.detachedHead to false
+
+HEAD is now at bbeda7b2 Merge pull request #1417 from morpho-org/devin/1795391511-midnight-buy-event-order
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/forge-std'
+Submodule 'lib/metamorpho' (https://github.com/morpho-org/metamorpho) registered for path 'lib/metamorpho'
+Submodule 'lib/metamorpho-v1.1' (https://github.com/morpho-org/metamorpho-v1.1) registered for path 'lib/metamorpho-v1.1'
+Submodule 'lib/midnight' (https://github.com/morpho-org/midnight) registered for path 'lib/midnight'
+Submodule 'lib/morpho-blue' (https://github.com/morpho-org/morpho-blue) registered for path 'lib/morpho-blue'
+Submodule 'lib/morpho-blue-irm' (https://github.com/morpho-org/morpho-blue-irm) registered for path 'lib/morpho-blue-irm'
+Submodule 'lib/openzeppelin-contracts' (https://github.com/openzeppelin/openzeppelin-contracts) registered for path 'lib/openzeppelin-contracts'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/midnight'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue-irm'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/openzeppelin-contracts'...
+Submodule path 'lib/forge-std': checked out '0844d7e1fc5e60d77b68e469bff60265f236c398'
+Submodule path 'lib/metamorpho': checked out '00da9ad27da8051bce663eeac02f3b9c0c0aa8d8'
+Submodule 'lib/erc4626-tests' (https://github.com/a16z/erc4626-tests) registered for path 'lib/metamorpho/lib/erc4626-tests'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho/lib/forge-std'
+Submodule 'lib/morpho-blue' (https://github.com/morpho-org/morpho-blue) registered for path 'lib/metamorpho/lib/morpho-blue'
+Submodule 'lib/morpho-blue-irm' (https://github.com/morpho-labs/morpho-blue-irm) registered for path 'lib/metamorpho/lib/morpho-blue-irm'
+Submodule 'lib/openzeppelin-contracts' (https://github.com/openzeppelin/openzeppelin-contracts) registered for path 'lib/metamorpho/lib/openzeppelin-contracts'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/erc4626-tests'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue-irm'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/openzeppelin-contracts'...
+Submodule path 'lib/metamorpho/lib/erc4626-tests': checked out '232ff9ba8194e406967f52ecc5cb52ed764209e9'
+Submodule path 'lib/metamorpho/lib/forge-std': checked out 'bf909b22fa55e244796dfa920c9639fdffa1c545'
+Submodule path 'lib/metamorpho/lib/morpho-blue': checked out 'e701e7ea524633682f81e355bec0d7c88fe02f65'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho/lib/morpho-blue/lib/forge-std'
+Submodule 'lib/halmos-cheatcodes' (https://github.com/a16z/halmos-cheatcodes.git) registered for path 'lib/metamorpho/lib/morpho-blue/lib/halmos-cheatcodes'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue/lib/halmos-cheatcodes'...
+Submodule path 'lib/metamorpho/lib/morpho-blue/lib/forge-std': checked out '2f112697506eab12d433a65fdc31a639548fe365'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho/lib/morpho-blue/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/metamorpho/lib/morpho-blue/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/metamorpho/lib/morpho-blue/lib/halmos-cheatcodes': checked out 'a02072cd5eb8560d00c3f4a73b27831ec6e3137e'
+Submodule path 'lib/metamorpho/lib/morpho-blue-irm': checked out 'a7d9cce3451b4a106bfd40933ac57a785b5228f3'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho/lib/morpho-blue-irm/lib/forge-std'
+Submodule 'lib/morpho-blue' (https://github.com/morpho-org/morpho-blue) registered for path 'lib/metamorpho/lib/morpho-blue-irm/lib/morpho-blue'
+Submodule 'lib/solmate' (https://github.com/transmissions11/solmate) registered for path 'lib/metamorpho/lib/morpho-blue-irm/lib/solmate'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue-irm/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue-irm/lib/morpho-blue'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue-irm/lib/solmate'...
+Submodule path 'lib/metamorpho/lib/morpho-blue-irm/lib/forge-std': checked out '74cfb77e308dd188d2f58864aaf44963ae6b88b1'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho/lib/morpho-blue-irm/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue-irm/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/metamorpho/lib/morpho-blue-irm/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/metamorpho/lib/morpho-blue-irm/lib/morpho-blue': checked out '55d2d99304fb3fb930c688462ae2ccabb1d533ad'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std'...
+Submodule path 'lib/metamorpho/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std': checked out '2f112697506eab12d433a65fdc31a639548fe365'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/metamorpho/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/metamorpho/lib/morpho-blue-irm/lib/solmate': checked out 'fadb2e2778adbf01c80275bfb99e5c14969d964b'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho/lib/morpho-blue-irm/lib/solmate/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/morpho-blue-irm/lib/solmate/lib/ds-test'...
+Submodule path 'lib/metamorpho/lib/morpho-blue-irm/lib/solmate/lib/ds-test': checked out 'cd98eff28324bfac652e63a239a60632a761790b'
+Submodule path 'lib/metamorpho/lib/openzeppelin-contracts': checked out '932fddf69a699a9a80fd2396fd1a2ab91cdda123'
+Submodule 'lib/erc4626-tests' (https://github.com/a16z/erc4626-tests.git) registered for path 'lib/metamorpho/lib/openzeppelin-contracts/lib/erc4626-tests'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho/lib/openzeppelin-contracts/lib/forge-std'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/openzeppelin-contracts/lib/erc4626-tests'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/openzeppelin-contracts/lib/forge-std'...
+Submodule path 'lib/metamorpho/lib/openzeppelin-contracts/lib/erc4626-tests': checked out '8b1d7c2ac248c33c3506b1bff8321758943c5e11'
+Submodule path 'lib/metamorpho/lib/openzeppelin-contracts/lib/forge-std': checked out 'eb980e1d4f0e8173ec27da77297ae411840c8ccb'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho/lib/openzeppelin-contracts/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho/lib/openzeppelin-contracts/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/metamorpho/lib/openzeppelin-contracts/lib/forge-std/lib/ds-test': checked out 'cd98eff28324bfac652e63a239a60632a761790b'
+Submodule path 'lib/metamorpho-v1.1': checked out '2d160ba9bb945ca3bf12efb182427445dce59c27'
+Submodule 'lib/erc4626-tests' (https://github.com/a16z/erc4626-tests) registered for path 'lib/metamorpho-v1.1/lib/erc4626-tests'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho-v1.1/lib/forge-std'
+Submodule 'lib/morpho-blue' (https://github.com/morpho-org/morpho-blue) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue'
+Submodule 'lib/morpho-blue-irm' (https://github.com/morpho-labs/morpho-blue-irm) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue-irm'
+Submodule 'lib/openzeppelin-contracts' (https://github.com/openzeppelin/openzeppelin-contracts) registered for path 'lib/metamorpho-v1.1/lib/openzeppelin-contracts'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/erc4626-tests'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue-irm'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/openzeppelin-contracts'...
+Submodule path 'lib/metamorpho-v1.1/lib/erc4626-tests': checked out '232ff9ba8194e406967f52ecc5cb52ed764209e9'
+Submodule path 'lib/metamorpho-v1.1/lib/forge-std': checked out 'bf909b22fa55e244796dfa920c9639fdffa1c545'
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue': checked out 'e701e7ea524633682f81e355bec0d7c88fe02f65'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue/lib/forge-std'
+Submodule 'lib/halmos-cheatcodes' (https://github.com/a16z/halmos-cheatcodes.git) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue/lib/halmos-cheatcodes'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue/lib/halmos-cheatcodes'...
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue/lib/forge-std': checked out '2f112697506eab12d433a65fdc31a639548fe365'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue/lib/halmos-cheatcodes': checked out 'a02072cd5eb8560d00c3f4a73b27831ec6e3137e'
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue-irm': checked out 'a7d9cce3451b4a106bfd40933ac57a785b5228f3'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/forge-std'
+Submodule 'lib/morpho-blue' (https://github.com/morpho-org/morpho-blue) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/morpho-blue'
+Submodule 'lib/solmate' (https://github.com/transmissions11/solmate) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/solmate'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/morpho-blue'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/solmate'...
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/forge-std': checked out '74cfb77e308dd188d2f58864aaf44963ae6b88b1'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/morpho-blue': checked out '55d2d99304fb3fb930c688462ae2ccabb1d533ad'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std'...
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std': checked out '2f112697506eab12d433a65fdc31a639548fe365'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/solmate': checked out 'fadb2e2778adbf01c80275bfb99e5c14969d964b'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/solmate/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/solmate/lib/ds-test'...
+Submodule path 'lib/metamorpho-v1.1/lib/morpho-blue-irm/lib/solmate/lib/ds-test': checked out 'cd98eff28324bfac652e63a239a60632a761790b'
+Submodule path 'lib/metamorpho-v1.1/lib/openzeppelin-contracts': checked out '932fddf69a699a9a80fd2396fd1a2ab91cdda123'
+Submodule 'lib/erc4626-tests' (https://github.com/a16z/erc4626-tests.git) registered for path 'lib/metamorpho-v1.1/lib/openzeppelin-contracts/lib/erc4626-tests'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/metamorpho-v1.1/lib/openzeppelin-contracts/lib/forge-std'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/openzeppelin-contracts/lib/erc4626-tests'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/openzeppelin-contracts/lib/forge-std'...
+Submodule path 'lib/metamorpho-v1.1/lib/openzeppelin-contracts/lib/erc4626-tests': checked out '8b1d7c2ac248c33c3506b1bff8321758943c5e11'
+Submodule path 'lib/metamorpho-v1.1/lib/openzeppelin-contracts/lib/forge-std': checked out 'eb980e1d4f0e8173ec27da77297ae411840c8ccb'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/metamorpho-v1.1/lib/openzeppelin-contracts/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/metamorpho-v1.1/lib/openzeppelin-contracts/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/metamorpho-v1.1/lib/openzeppelin-contracts/lib/forge-std/lib/ds-test': checked out 'cd98eff28324bfac652e63a239a60632a761790b'
+Submodule path 'lib/midnight': checked out '4e2570e51171d09228645b2d5bdf84ef24b1720b'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/midnight/lib/forge-std'
+Submodule 'lib/morpho-blue' (https://github.com/morpho-org/morpho-blue) registered for path 'lib/midnight/lib/morpho-blue'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/midnight/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/midnight/lib/morpho-blue'...
+Submodule path 'lib/midnight/lib/forge-std': checked out '620536fa5277db4e3fd46772d5cbc1ea0696fb43'
+Submodule path 'lib/midnight/lib/morpho-blue': checked out '528ccf43568e2f45ccd14fb2dcfcbaf46311f398'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/midnight/lib/morpho-blue/lib/forge-std'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/midnight/lib/morpho-blue/lib/forge-std'...
+Submodule path 'lib/midnight/lib/morpho-blue/lib/forge-std': checked out '2f112697506eab12d433a65fdc31a639548fe365'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/midnight/lib/morpho-blue/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/midnight/lib/morpho-blue/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/midnight/lib/morpho-blue/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/morpho-blue': checked out 'bc479b91828f697d88a8cd6adaee4e6992b80ec6'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/morpho-blue/lib/forge-std'
+Submodule 'lib/solmate' (https://github.com/transmissions11/solmate) registered for path 'lib/morpho-blue/lib/solmate'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue/lib/solmate'...
+Submodule path 'lib/morpho-blue/lib/forge-std': checked out '2f112697506eab12d433a65fdc31a639548fe365'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/morpho-blue/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/morpho-blue/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/morpho-blue/lib/solmate': checked out '97bdb2003b70382996a79a406813f76417b1cf90'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/morpho-blue/lib/solmate/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue/lib/solmate/lib/ds-test'...
+Submodule path 'lib/morpho-blue/lib/solmate/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/morpho-blue-irm': checked out '2bce6da3ebe910ceeec963781aa3f4b4322c296e'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/morpho-blue-irm/lib/forge-std'
+Submodule 'lib/morpho-blue' (https://github.com/morpho-org/morpho-blue) registered for path 'lib/morpho-blue-irm/lib/morpho-blue'
+Submodule 'lib/solmate' (https://github.com/transmissions11/solmate) registered for path 'lib/morpho-blue-irm/lib/solmate'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue-irm/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue-irm/lib/morpho-blue'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue-irm/lib/solmate'...
+Submodule path 'lib/morpho-blue-irm/lib/forge-std': checked out '74cfb77e308dd188d2f58864aaf44963ae6b88b1'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/morpho-blue-irm/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue-irm/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/morpho-blue-irm/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/morpho-blue-irm/lib/morpho-blue': checked out 'cf3f0ce68db99421bcd808d505cfe49d61f4eaa0'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std'
+Submodule 'lib/halmos-cheatcodes' (https://github.com/a16z/halmos-cheatcodes.git) registered for path 'lib/morpho-blue-irm/lib/morpho-blue/lib/halmos-cheatcodes'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue-irm/lib/morpho-blue/lib/halmos-cheatcodes'...
+Submodule path 'lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std': checked out '2f112697506eab12d433a65fdc31a639548fe365'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std/lib/ds-test'...
+Submodule path 'lib/morpho-blue-irm/lib/morpho-blue/lib/forge-std/lib/ds-test': checked out 'e282159d5170298eb2455a6c05280ab5a73a4ef0'
+Submodule path 'lib/morpho-blue-irm/lib/morpho-blue/lib/halmos-cheatcodes': checked out 'a02072cd5eb8560d00c3f4a73b27831ec6e3137e'
+Submodule path 'lib/morpho-blue-irm/lib/solmate': checked out 'fadb2e2778adbf01c80275bfb99e5c14969d964b'
+Submodule 'lib/ds-test' (https://github.com/dapphub/ds-test) registered for path 'lib/morpho-blue-irm/lib/solmate/lib/ds-test'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/morpho-blue-irm/lib/solmate/lib/ds-test'...
+Submodule path 'lib/morpho-blue-irm/lib/solmate/lib/ds-test': checked out 'cd98eff28324bfac652e63a239a60632a761790b'
+Submodule path 'lib/openzeppelin-contracts': checked out 'b72e3da0ec1f47e4a7911a4c06dc92e78c646607'
+Submodule 'lib/erc4626-tests' (https://github.com/a16z/erc4626-tests.git) registered for path 'lib/openzeppelin-contracts/lib/erc4626-tests'
+Submodule 'lib/forge-std' (https://github.com/foundry-rs/forge-std) registered for path 'lib/openzeppelin-contracts/lib/forge-std'
+Submodule 'lib/halmos-cheatcodes' (https://github.com/a16z/halmos-cheatcodes) registered for path 'lib/openzeppelin-contracts/lib/halmos-cheatcodes'
+Cloning into '/home/abdullah/bounty/vault-v2/lib/openzeppelin-contracts/lib/erc4626-tests'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/openzeppelin-contracts/lib/forge-std'...
+Cloning into '/home/abdullah/bounty/vault-v2/lib/openzeppelin-contracts/lib/halmos-cheatcodes'...
+Submodule path 'lib/openzeppelin-contracts/lib/erc4626-tests': checked out '8b1d7c2ac248c33c3506b1bff8321758943c5e11'
+Submodule path 'lib/openzeppelin-contracts/lib/forge-std': checked out '8f24d6b04c92975e0795b5868aa0d783251cdeaa'
+Submodule path 'lib/openzeppelin-contracts/lib/halmos-cheatcodes': checked out 'c0d865508c0fee0a11b97732c5e90f9cad6b65a5'
+Error: Encountered invalid solc version in src/adapters/midnight/MidnightAdapter.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/MidnightAdapterFactory.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/gates/IKRCompatibleEnterGate.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/gates/IKRCompatibleEnterGateFactory.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/gates/WhitelistEnterSubGate.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/gates/WhitelistEnterSubGateFactory.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/ratifiers/MidnightAdapterPriceRatifierV1.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/ratifiers/MidnightAdapterRateRatifierV1.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/ratifiers/MidnightAdapterPriceRatifierV1.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/MidnightAdapterFactory.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/gates/IKRCompatibleEnterGate.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/gates/IKRCompatibleEnterGate.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/gates/WhitelistEnterSubGate.sol: No solc version exists that matches the version requirement: =0.8.37
+Encountered invalid solc version in src/adapters/midnight/gates/WhitelistEnterSubGate.sol: No solc version exists that matches the version requirement: =0.8.37
+abdullah@beelinkpc:~/bounty/vault-v2$ 
+abdullah@beelinkpc:~/bounty/vault-v2$ # 1. All in-scope files + Midnight Adapter README
+{
+  for f in $(find src/adapters/midnight -type f | sort); do
+    echo "================================================================================"
+    echo "FILE: $f"
+    echo "================================================================================"
+    nl -ba "$f"
+    echo ""
+  done
+} > ~/bounty/in_scope_midnight.txt
+
+# 2. Core dependency context (VaultV2 + Midnight protocol + Midnight Certora specs)
+{
+  for f in \
+    src/VaultV2.sol \
+    src/interfaces/IAdapter.sol \
+    src/interfaces/IGate.sol \
+    src/interfaces/IVaultV2.sol \
+    $(find lib/midnight/src -name "*.sol" | sort) \
+    $(find certora/specs -name "*Midnight*" | sort); do
+    if [ -f "$f" ]; then
+      echo "================================================================================"
+      echo "FILE: $f"
+      echo "================================================================================"
+      nl -ba "$f"
+      echo ""
+    fi
+  done
+} > ~/bounty/context_vault_and_midnight.txt
+
+ls -lh ~/bounty/in_scope_midnight.txt ~/bounty/context_vault_and_midnight.txt
+-rw-rw-r-- 1 abdullah abdullah 262K Nov 27 18:11 /home/abdullah/bounty/context_vault_and_midnight.txt
+-rw-rw-r-- 1 abdullah abdullah 119K Nov 27 18:11 /home/abdullah/bounty/in_scope_midnight.txt
+abdullah@beelinkpc:~/bounty/vault-v2$ 
+abdullah@beelinkpc:~/bounty/vault-v2$ cd ~/bounty/vault-v2
+
+# 1. Bundle libraries + Midnight tests
+{
+  for f in \
+    src/libraries/MathLib.sol \
+    src/libraries/SafeERC20Lib.sol \
+    src/libraries/ConstantsLib.sol \
+    test/MidnightAdapterTest.sol \
+    test/MidnightAdapterRatifiersV1Test.sol \
+    test/integration/MidnightAdapterIntegrationTest.sol \
+    test/periphery/IKRCompatibleEnterGateTest.sol \
+    test/periphery/WhitelistEnterSubGateTest.sol; do
+    if [ -f "$f" ]; then
+      echo "================================================================================"
+      echo "FILE: $f"
+      echo "================================================================================"
+      nl -ba "$f"
+      echo ""
+    fi
+  done
+} > ~/bounty/libs_and_tests.txt
+
+ls -lh ~/bounty/libs_and_tests.txt
+abdullah@beelinkpc:~/bounty/vault-v2$ cd ~/bounty/vault-v2
+
+# 1. Bundle libraries + Midnight tests
+{
+  for f in \
+    src/libraries/MathLib.sol \
+    src/libraries/SafeERC20Lib.sol \
+    src/libraries/ConstantsLib.sol \
+    test/MidnightAdapterTest.sol \
+    test/MidnightAdapterRatifiersV1Test.sol \
+    test/integration/MidnightAdapterIntegrationTest.sol \
+    test/periphery/IKRCompatibleEnterGateTest.sol \
+    test/periphery/WhitelistEnterSubGateTest.sol; do
+    if [ -f "$f" ]; then
+      echo "================================================================================"
+      echo "FILE: $f"
+      echo "================================================================================"
+      nl -ba "$f"
+      echo ""
+    fi
+  done
+} > ~/bounty/libs_and_tests.txt
+
+ls -lh ~/bounty/libs_and_tests.txt
+-rw-rw-r-- 1 abdullah abdullah 508K Nov 27 20:24 /home/abdullah/bounty/libs_and_tests.txt
+abdullah@beelinkpc:~/bounty/vault-v2$ 
+abdullah@beelinkpc:~/bounty/vault-v2$ cd ~/bounty/vault-v2
+
+# 1. Extract all 3 draft audit PDFs to text (install poppler-utils if pdftotext isn't installed)
+{
+  for f in audits/2026-10-12-midnight-adapter-*.pdf; do
+    echo "================================================================================"
+    echo "PDF: $f"
+    echo "================================================================================"
+    pdftotext "$f" -
+    echo ""
+  done
+} > ~/bounty/prior_audits.txt
+
+ls -lh ~/bounty/prior_audits.txt
+-bash: pdftotext: command not found
+-bash: pdftotext: command not found
+-rw-rw-r-- 1 abdullah abdullah 443 Nov 27 20:48 /home/abdullah/bounty/prior_audits.txt
+abdullah@beelinkpc:~/bounty/vault-v2$ sudo apt-get install pdftotext
+[sudo: authenticate] Password:     
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+E: Unable to locate package pdftotext
+abdullah@beelinkpc:~/bounty/vault-v2$ pip install pdftotext
+error: externally-managed-environment
+
+× This environment is externally managed
+╰─> To install Python packages system-wide, try apt install
+    python3-xyz, where xyz is the package you are trying to
+    install.
+    
+    If you wish to install a non-Debian-packaged Python package,
+    create a virtual environment using python3 -m venv path/to/venv.
+    Then use path/to/venv/bin/python and path/to/venv/bin/pip. Make
+    sure you have python3-full installed.
+    
+    If you wish to install a non-Debian packaged Python application,
+    it may be easiest to use pipx install xyz, which will manage a
+    virtual environment for you. Make sure you have pipx installed.
+    
+    See /usr/share/doc/python3.14/README.venv for more information.
+
+note: If you believe this is a mistake, please contact your Python installation or OS distribution provider. You can override this, at the risk of breaking your Python installation or OS, by passing --break-system-packages.
+hint: See PEP 668 for the detailed specification.
+abdullah@beelinkpc:~/bounty/vault-v2$ sudo apt-get install -y poppler-utils
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+Solving dependencies... Done
+The following additional packages will be installed:
+  libdeflate0 libgpgme45 libgpgmepp7 libjbig0 libjpeg-turbo8 libjpeg8
+  liblerc4 libnspr4 libnss3 libopenjp2-7 libpoppler156 libtiff6 libwebp7
+  poppler-data
+Suggested packages:
+  ghostscript fonts-japanese-mincho | fonts-ipafont-mincho
+  fonts-japanese-gothic | fonts-ipafont-gothic fonts-arphic-ukai
+  fonts-arphic-uming fonts-nanum
+The following NEW packages will be installed:
+  libdeflate0 libgpgme45 libgpgmepp7 libjbig0 libjpeg-turbo8 libjpeg8
+  liblerc4 libnspr4 libnss3 libopenjp2-7 libpoppler156 libtiff6 libwebp7
+  poppler-data poppler-utils
+0 upgraded, 15 newly installed, 0 to remove and 65 not upgraded.
+Need to get 6472 kB of archives.
+After this operation, 27.1 MB of additional disk space will be used.
+Get:1 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 poppler-data all 0.4.12-1build1 [2000 kB]
+Get:2 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 libdeflate0 amd64 1.23-2ubuntu1 [51.7 kB]
+Get:3 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 libgpgme45 amd64 2.0.1-2build1 [140 kB]
+Get:4 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 libgpgmepp7 amd64 2.0.0-2 [131 kB]
+Get:5 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 libjpeg-turbo8 amd64 2.1.5-4ubuntu4 [153 kB]
+Get:6 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 libjpeg8 amd64 8c-2ubuntu12 [2142 B]
+Get:7 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 liblerc4 amd64 4.0.0+ds-5ubuntu2 [207 kB]
+Get:8 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 libnspr4 amd64 2:4.38.2-1ubuntu1 [118 kB]
+Get:9 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main amd64 libnss3 amd64 2:3.120-1ubuntu2.2 [1514 kB]
+Get:10 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main amd64 libopenjp2-7 amd64 2.5.4-1ubuntu0.1 [187 kB]
+Get:11 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 libjbig0 amd64 2.1-6.1ubuntu3 [30.0 kB]
+Get:12 http://pk.archive.ubuntu.com/ubuntu resolute/main amd64 libwebp7 amd64 1.5.0-0.1build1 [264 kB]
+Ign:13 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main amd64 libtiff6 amd64 4.7.0-3ubuntu5
+Get:14 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main amd64 libpoppler156 amd64 26.01.0-2ubuntu0.3 [1238 kB]
+Get:15 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main amd64 poppler-utils amd64 26.01.0-2ubuntu0.3 [231 kB]
+Err:13 http://security.ubuntu.com/ubuntu resolute-updates/main amd64 libtiff6 amd64 4.7.0-3ubuntu5
+  404  Not Found [IP: 91.189.91.82 80]
+  404  Not Found [IP: 91.189.91.83 80]
+Fetched 6267 kB in 7s (850 kB/s)                                              
+E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/t/tiff/libtiff6_4.7.0-3ubuntu5_amd64.deb  404  Not Found [IP: 91.189.91.83 80]
+E: Unable to fetch some archives, maybe run apt update or try with --fix-missing?
+abdullah@beelinkpc:~/bounty/vault-v2$ cd ~/bounty/vault-v2
+
+# 1. Extract all 3 draft audit PDFs to text (install poppler-utils if pdftotext isn't installed)
+{
+  for f in audits/2026-10-12-midnight-adapter-*.pdf; do
+    echo "================================================================================"
+    echo "PDF: $f"
+    echo "================================================================================"
+    pdftotext "$f" -
+    echo ""
+  done
+} > ~/bounty/prior_audits.txt
+
+ls -lh ~/bounty/prior_audits.txt
+-bash: pdftotext: command not found
+-bash: pdftotext: command not found
+-rw-rw-r-- 1 abdullah abdullah 443 Nov 27 20:51 /home/abdullah/bounty/prior_audits.txt
+abdullah@beelinkpc:~/bounty/vault-v2$ sudo apt-get install -y poppler-utils
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+Solving dependencies... Done
+The following additional packages will be installed:
+  libdeflate0 libgpgme45 libgpgmepp7 libjbig0 libjpeg-turbo8 libjpeg8
+  liblerc4 libnspr4 libnss3 libopenjp2-7 libpoppler156 libtiff6 libwebp7
+  poppler-data
+Suggested packages:
+  ghostscript fonts-japanese-mincho | fonts-ipafont-mincho
+  fonts-japanese-gothic | fonts-ipafont-gothic fonts-arphic-ukai
+  fonts-arphic-uming fonts-nanum
+The following NEW packages will be installed:
+  libdeflate0 libgpgme45 libgpgmepp7 libjbig0 libjpeg-turbo8 libjpeg8
+  liblerc4 libnspr4 libnss3 libopenjp2-7 libpoppler156 libtiff6 libwebp7
+  poppler-data poppler-utils
+0 upgraded, 15 newly installed, 0 to remove and 65 not upgraded.
+Need to get 206 kB/6472 kB of archives.
+After this operation, 27.1 MB of additional disk space will be used.
+Ign:1 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main amd64 libtiff6 amd64 4.7.0-3ubuntu5
+Err:1 http://security.ubuntu.com/ubuntu resolute-updates/main amd64 libtiff6 amd64 4.7.0-3ubuntu5
+  404  Not Found [IP: 185.125.190.82 80]
+  404  Not Found [IP: 91.189.92.22 80]
+E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/t/tiff/libtiff6_4.7.0-3ubuntu5_amd64.deb  404  Not Found [IP: 91.189.92.22 80]
+E: Unable to fetch some archives, maybe run apt update or try with --fix-missing?
+abdullah@beelinkpc:~/bounty/vault-v2$ sudo apt update --fix-mission
+E: Command line option --fix-mission is not understood in combination with the other options
+abdullah@beelinkpc:~/bounty/vault-v2$ sudo apt update --fix-missing
+Hit:1 http://pk.archive.ubuntu.com/ubuntu resolute InRelease
+Get:2 http://pk.archive.ubuntu.com/ubuntu resolute-updates InRelease [137 kB]
+Get:3 http://security.ubuntu.com/ubuntu resolute-security InRelease [137 kB]
+Get:4 http://pk.archive.ubuntu.com/ubuntu resolute-backports InRelease [137 kB]
+Get:5 http://security.ubuntu.com/ubuntu resolute-security/main amd64 Packages [764 kB]
+Get:6 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main amd64 Packages [927 kB]
+Get:7 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main Translation-en [205 kB]
+Get:8 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main amd64 Components [110 kB]
+Get:9 http://pk.archive.ubuntu.com/ubuntu resolute-updates/universe amd64 Packages [401 kB]
+Get:10 http://pk.archive.ubuntu.com/ubuntu resolute-updates/universe Translation-en [127 kB]
+Get:11 http://pk.archive.ubuntu.com/ubuntu resolute-updates/universe amd64 Components [208 kB]
+Get:12 http://pk.archive.ubuntu.com/ubuntu resolute-backports/universe amd64 Components [1056 B]
+Get:13 http://security.ubuntu.com/ubuntu resolute-security/main Translation-en [165 kB]
+Get:14 http://security.ubuntu.com/ubuntu resolute-security/main amd64 Components [46.7 kB]
+Get:15 http://security.ubuntu.com/ubuntu resolute-security/universe amd64 Packages [228 kB]
+Get:16 http://security.ubuntu.com/ubuntu resolute-security/universe Translation-en [74.4 kB]
+Get:17 http://security.ubuntu.com/ubuntu resolute-security/universe amd64 Components [62.7 kB]
+Fetched 3731 kB in 8s (472 kB/s)                                              
+80 packages can be upgraded. Run 'apt list --upgradable' to see them.
+abdullah@beelinkpc:~/bounty/vault-v2$ sudo apt-get install -y poppler-utils
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+Solving dependencies... Done
+The following additional packages will be installed:
+  libdeflate0 libgpgme45 libgpgmepp7 libjbig0 libjpeg-turbo8 libjpeg8
+  liblerc4 libnspr4 libnss3 libopenjp2-7 libpoppler156 libtiff6 libwebp7
+  poppler-data
+Suggested packages:
+  ghostscript fonts-japanese-mincho | fonts-ipafont-mincho
+  fonts-japanese-gothic | fonts-ipafont-gothic fonts-arphic-ukai
+  fonts-arphic-uming fonts-nanum
+The following NEW packages will be installed:
+  libdeflate0 libgpgme45 libgpgmepp7 libjbig0 libjpeg-turbo8 libjpeg8
+  liblerc4 libnspr4 libnss3 libopenjp2-7 libpoppler156 libtiff6 libwebp7
+  poppler-data poppler-utils
+0 upgraded, 15 newly installed, 0 to remove and 80 not upgraded.
+Need to get 206 kB/6473 kB of archives.
+After this operation, 27.1 MB of additional disk space will be used.
+Get:1 http://pk.archive.ubuntu.com/ubuntu resolute-updates/main amd64 libtiff6 amd64 4.7.0-3ubuntu5.1 [206 kB]
+Fetched 206 kB in 4s (50.9 kB/s)   
+debconf: unable to initialize frontend: Dialog
+debconf: (No usable dialog-like program is installed, so the dialog based frontend cannot be used. at /usr/share/perl5/Debconf/FrontEnd/Dialog.pm line 79, <STDIN> line 15.)
+debconf: falling back to frontend: Readline
+Selecting previously unselected package poppler-data.
+(Reading database ... 166980 files and directories currently installed.)
+Preparing to unpack .../00-poppler-data_0.4.12-1build1_all.deb ...
+Unpacking poppler-data (0.4.12-1build1) ...
+Selecting previously unselected package libdeflate0:amd64.
+Preparing to unpack .../01-libdeflate0_1.23-2ubuntu1_amd64.deb ...
+Unpacking libdeflate0:amd64 (1.23-2ubuntu1) ...
+Selecting previously unselected package libgpgme45:amd64.
+Preparing to unpack .../02-libgpgme45_2.0.1-2build1_amd64.deb ...
+Unpacking libgpgme45:amd64 (2.0.1-2build1) ...
+Selecting previously unselected package libgpgmepp7:amd64.
+Preparing to unpack .../03-libgpgmepp7_2.0.0-2_amd64.deb ...
+Unpacking libgpgmepp7:amd64 (2.0.0-2) ...
+Selecting previously unselected package libjpeg-turbo8:amd64.
+Preparing to unpack .../04-libjpeg-turbo8_2.1.5-4ubuntu4_amd64.deb ...
+Unpacking libjpeg-turbo8:amd64 (2.1.5-4ubuntu4) ...
+Selecting previously unselected package libjpeg8:amd64.
+Preparing to unpack .../05-libjpeg8_8c-2ubuntu12_amd64.deb ...
+Unpacking libjpeg8:amd64 (8c-2ubuntu12) ...
+Selecting previously unselected package liblerc4:amd64.
+Preparing to unpack .../06-liblerc4_4.0.0+ds-5ubuntu2_amd64.deb ...
+Unpacking liblerc4:amd64 (4.0.0+ds-5ubuntu2) ...
+Selecting previously unselected package libnspr4:amd64.
+Preparing to unpack .../07-libnspr4_2%3a4.38.2-1ubuntu1_amd64.deb ...
+Unpacking libnspr4:amd64 (2:4.38.2-1ubuntu1) ...
+Selecting previously unselected package libnss3:amd64.
+Preparing to unpack .../08-libnss3_2%3a3.120-1ubuntu2.2_amd64.deb ...
+Unpacking libnss3:amd64 (2:3.120-1ubuntu2.2) ...
+Selecting previously unselected package libopenjp2-7:amd64.
+Preparing to unpack .../09-libopenjp2-7_2.5.4-1ubuntu0.1_amd64.deb ...
+Unpacking libopenjp2-7:amd64 (2.5.4-1ubuntu0.1) ...
+Selecting previously unselected package libjbig0:amd64.
+Preparing to unpack .../10-libjbig0_2.1-6.1ubuntu3_amd64.deb ...
+Unpacking libjbig0:amd64 (2.1-6.1ubuntu3) ...
+Selecting previously unselected package libwebp7:amd64.
+Preparing to unpack .../11-libwebp7_1.5.0-0.1build1_amd64.deb ...
+Unpacking libwebp7:amd64 (1.5.0-0.1build1) ...
+Selecting previously unselected package libtiff6:amd64.
+Preparing to unpack .../12-libtiff6_4.7.0-3ubuntu5.1_amd64.deb ...
+Unpacking libtiff6:amd64 (4.7.0-3ubuntu5.1) ...
+Selecting previously unselected package libpoppler156:amd64.
+Preparing to unpack .../13-libpoppler156_26.01.0-2ubuntu0.3_amd64.deb ...
+Unpacking libpoppler156:amd64 (26.01.0-2ubuntu0.3) ...
+Selecting previously unselected package poppler-utils.
+Preparing to unpack .../14-poppler-utils_26.01.0-2ubuntu0.3_amd64.deb ...
+Unpacking poppler-utils (26.01.0-2ubuntu0.3) ...
+Setting up liblerc4:amd64 (4.0.0+ds-5ubuntu2) ...
+Setting up libdeflate0:amd64 (1.23-2ubuntu1) ...
+Setting up libjbig0:amd64 (2.1-6.1ubuntu3) ...
+Setting up poppler-data (0.4.12-1build1) ...
+Setting up libnspr4:amd64 (2:4.38.2-1ubuntu1) ...
+Setting up libjpeg-turbo8:amd64 (2.1.5-4ubuntu4) ...
+Setting up libwebp7:amd64 (1.5.0-0.1build1) ...
+Setting up libopenjp2-7:amd64 (2.5.4-1ubuntu0.1) ...
+Setting up libgpgme45:amd64 (2.0.1-2build1) ...
+Setting up libjpeg8:amd64 (8c-2ubuntu12) ...
+Setting up libgpgmepp7:amd64 (2.0.0-2) ...
+Setting up libnss3:amd64 (2:3.120-1ubuntu2.2) ...
+Setting up libtiff6:amd64 (4.7.0-3ubuntu5.1) ...
+Setting up libpoppler156:amd64 (26.01.0-2ubuntu0.3) ...
+Setting up poppler-utils (26.01.0-2ubuntu0.3) ...
+Processing triggers for libc-bin (2.43-2ubuntu2.7) ...
+Processing triggers for fontconfig (2.17.1-3ubuntu1) ...
+Scanning processes...                                                          
+Scanning candidates...                                                         
+Scanning processor microcode...                                                
+Scanning linux images...                                                       
+
+Pending kernel upgrade!
+Running kernel version:
+  7.0.0-43-generic
+Diagnostics:
+  The currently running kernel version is not the expected kernel version
+7.0.0-44-generic.
+
+Restarting the system to load the new kernel will not be handled
+automatically, so you should consider rebooting.
+
+The processor microcode seems to be up-to-date.
+
+Restarting services...
+
+Service restarts being deferred:
+ /etc/needrestart/restart.d/dbus.service
+ systemctl restart networkd-dispatcher.service
+ systemctl restart unattended-upgrades.service
+
+No containers need to be restarted.
+
+No user sessions are running outdated binaries.
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+abdullah@beelinkpc:~/bounty/vault-v2$ cd ~/bounty/vault-v2
+
+# 1. Extract all 3 draft audit PDFs to text (install poppler-utils if pdftotext isn't installed)
+{
+  for f in audits/2026-10-12-midnight-adapter-*.pdf; do
+    echo "================================================================================"
+    echo "PDF: $f"
+    echo "================================================================================"
+    pdftotext "$f" -
+    echo ""
+  done
+} > ~/bounty/prior_audits.txt
+
+ls -lh ~/bounty/prior_audits.txt
+-rw-rw-r-- 1 abdullah abdullah 104K Nov 27 20:53 /home/abdullah/bounty/prior_audits.txt
+abdullah@beelinkpc:~/bounty/vault-v2$ 
+																																																				================================================================================
+FILE: src/VaultV2.sol
+================================================================================
+     1	// SPDX-License-Identifier: GPL-2.0-or-later
+     2	// Copyright (c) 2025 Morpho Association
+     3	pragma solidity 0.8.28;
+     4	
+     5	import {IERC20} from "./interfaces/IERC20.sol";
+     6	import {IVaultV2, Caps} from "./interfaces/IVaultV2.sol";
+     7	import {IAdapter} from "./interfaces/IAdapter.sol";
+     8	import {IAdapterRegistry} from "./interfaces/IAdapterRegistry.sol";
+     9	
+    10	import {ErrorsLib} from "./libraries/ErrorsLib.sol";
+    11	import {EventsLib} from "./libraries/EventsLib.sol";
+    12	import "./libraries/ConstantsLib.sol"; // forge-lint: disable-line(unaliased-plain-import)
+    13	import {MathLib} from "./libraries/MathLib.sol";
+    14	import {SafeERC20Lib} from "./libraries/SafeERC20Lib.sol";
+    15	import {IReceiveSharesGate, ISendSharesGate, IReceiveAssetsGate, ISendAssetsGate} from "./interfaces/IGate.sol";
+    16	
+    17	/// ERC4626
+    18	/// @dev The vault is compliant with ERC-4626 and with ERC-2612 (permit extension). Though the vault has a non-conventional behaviour on max functions: they always return zero.
+    19	/// @dev totalSupply is not updated to include shares minted to fee recipients. One can call accrueInterestView to compute the updated totalSupply.
+    20	///
+    21	/// TOTAL ASSETS
+    22	/// @dev Adapters are responsible for reporting to the vault how much their investments are worth at any time, so that the vault can accrue interest or realize losses.
+    23	/// @dev _totalAssets stores the last recorded total assets. Use totalAssets() for the updated total assets.
+    24	/// @dev Upon interest accrual, the vault loops through adapters' realAssets(). If there are too many adapters and/or they consume too much gas on realAssets(), it could cause issues such as expensive interactions, even DOS.
+    25	///
+    26	/// LOSS REALIZATION
+    27	/// @dev Loss realization occurs in accrueInterest and decreases the total assets, causing shares to lose value.
+    28	/// @dev Vault shares should not be loanable to prevent shares shorting on loss realization. Shares can be flashloanable because flashloan-based shorting is prevented as interests and losses are only accounted once per transaction.
+    29	///
+    30	/// SHARE PRICE
+    31	/// @dev The share price can go down if the vault incurs some losses.
+    32	/// @dev To get some additional bounds on the share price upon interactions, a check must be performed on top.
+    33	/// @dev Interest/loss are accounted only once per transaction (at the first interaction with the vault).
+    34	/// @dev Donations increase the share price but not faster than the maxRate.
+    35	/// @dev The vault has 1 virtual asset and a decimal offset of max(0, 18 - assetDecimals). In order to protect against inflation attacks, the vault might need to be seeded with an initial deposit. See https://docs.openzeppelin.com/contracts/5.x/erc4626#inflation-attack
+    36	/// @dev Adapters may incur small dust losses due to rounding errors. If repeated, and the vault has very few assets, these could potentially lead to an abnormal deflation of the share price. To mitigate this risk, the vault should be seeded with a sufficient amount of assets to ensure that each interaction results in very small relative changes to the share price.
+    37	/// @dev Donations and forceDeallocate penalties increase the rate, which can attract opportunistic depositors which will dilute interest. This fact can be mitigated by reducing the maxRate.
+    38	///
+    39	/// CAPS
+    40	/// @dev Ids have an asset allocation, and can be absolutely capped and/or relatively capped.
+    41	/// @dev The allocation is not always up to date, because interest and losses are accounted only when (de)allocating in the corresponding markets.
+    42	/// @dev The caps are checked on allocate (where allocations can increase) for the ids returned by the adapter.
+    43	/// @dev Relative caps are "soft" in the sense that they are not checked on exit.
+    44	/// @dev Caps can be exceeded because of interest and donations in adapters (if adapters do not prevent them).
+    45	/// @dev The relative cap is relative to firstTotalAssets, not realAssets.
+    46	/// @dev The relative cap unit is WAD.
+    47	/// @dev To track allocations using events, use the Allocate and Deallocate events only.
+    48	///
+    49	/// FIRST TOTAL ASSETS
+    50	/// @dev The variable firstTotalAssets tracks the total assets after the first interest accrual of the transaction.
+    51	/// @dev Used to implement a mechanism that prevents bypassing relative caps with flashloans. This mechanism makes the caps conservative and can generate false positives, notably for big deposits that go through the liquidity adapter.
+    52	/// @dev Also used to accrue interest only once per transaction (see the "share price" section).
+    53	/// @dev Relative caps can still be manipulated by allocators (with short-term deposits), but it requires capital.
+    54	/// @dev The behavior of firstTotalAssets is different when the vault has totalAssets=0, but it does not matter internally because in this case there are no investments to cap.
+    55	///
+    56	/// ADAPTERS
+    57	/// @dev Loose specification of adapters:
+    58	/// - They must enforce that only the vault can call allocate/deallocate.
+    59	/// - They must report changes in allocation to the Vault (through allocate/deallocate).
+    60	/// - They must return the right ids on allocate/deallocate. Returned ids must not repeat.
+    61	/// - After a call to deallocate, the vault must have an approval to transfer at least `assets` from the adapter.
+    62	/// - They must make it possible to make deallocate possible (for in-kind redemptions).
+    63	/// - The totalAssets() calculation ignores markets for which the vault has no allocation.
+    64	/// - During realAssets and allocate, they must not reenter the vault, directly or indirectly, via CALL or STATICCALL, except to call allocation. They might not statically prevent it, but the curator must not interact with markets that can re-enter the vault.
+    65	/// - After an update, the sum of the changes returned after interactions with a given market must be exactly the current estimated position.
+    66	/// @dev Ids being reused are useful to cap multiple investments that have a common property.
+    67	/// @dev Allocating is prevented if one of the ids' absolute cap is zero and deallocating is prevented if the id's allocation is zero. This prevents interactions with zero assets with unknown markets. For markets that share all their ids, it will be impossible to "disable" them (preventing any interaction) without disabling the others using the same ids.
+    68	/// @dev On allocate or deallocate, the adapters might lose some assets (total realAssets decreases), for instance due to roundings or entry/exit fees. This loss should stay negligible compared to gas. Adapters might not statically ensure this, but the curators should not interact with markets that can create big entry/exit losses.
+    69	/// @dev Except particular scenarios, adapters should be removed only if they have no assets. In order to ensure no allocator can allocate some assets in an adapter being removed, there should be an id exclusive to the adapter with its cap set to zero.
+    70	///
+    71	/// ADAPTER REGISTRY
+    72	/// @dev An adapter registry can be added to restrict the adapters. This is useful to commit to using only a certain type of adapters for example.
+    73	/// @dev If adapterRegistry is set to address(0), the vault can have any adapters.
+    74	/// @dev When an adapterRegistry is set, it retroactively checks already added adapters.
+    75	/// @dev If the adapterRegistry now returns false for an already added adapter, it doesn't impact the vault's functioning.
+    76	/// @dev The invariant that adapters of the vault are all in the registry holds only if the registry cannot remove adapters (is "add only").
+    77	///
+    78	/// LIQUIDITY ADAPTER
+    79	/// @dev Liquidity is allocated to the liquidityAdapter on deposit/mint, and deallocated from the liquidityAdapter on withdraw/redeem if idle assets don't cover the withdrawal.
+    80	/// @dev The liquidity adapter is useful on exit, so that exit liquidity is available in addition to the idle assets. But the same adapter/data is used for both entry and exit to have the property that in the general case looping supply-withdraw or withdraw-supply should not change the allocation.
+    81	/// @dev If a cap (absolute or relative) associated with the ids returned by the liquidity adapter on the liquidity data is reached, deposit/mint will revert. In particular, when the vault is empty or almost empty, the relative cap check is likely to make deposits revert.
+    82	///
+    83	/// TOKEN REQUIREMENTS
+    84	/// @dev List of assumptions on the token that guarantees that the vault behaves as expected:
+    85	/// - It should be ERC-20 compliant, except that it can omit return values on transfer and transferFrom.
+    86	/// - The balance of the vault should only decrease on transfer and transferFrom.
+    87	/// - It should not re-enter the vault on transfer or transferFrom.
+    88	/// - The balance of the sender (resp. receiver) should decrease (resp. increase) by exactly the given amount on transfer and transferFrom. In particular, tokens with fees on transfer are not supported.
+    89	///
+    90	/// LIVENESS REQUIREMENTS
+    91	/// @dev List of assumptions that guarantees the vault's liveness properties:
+    92	/// - Adapters should not revert on realAssets.
+    93	/// - The token should not revert on transfer and transferFrom if balances and approvals are right.
+    94	/// - The token should not revert on transfer to self.
+    95	/// - totalAssets and totalSupply must stay below ~10^35. Initially there are min(1, 10^(18-decimals)) shares per asset.
+    96	/// - The vault is pinged at least every 10 years.
+    97	/// - Adapters must not revert on deallocate if the underlying markets are liquid.
+    98	///
+    99	/// TIMELOCKS
+   100	/// @dev The timelock duration of decreaseTimelock is the timelock duration of the function whose timelock is being decreased (e.g. the timelock of decreaseTimelock(addAdapter, ...) is timelock[addAdapter]).
+   101	/// @dev It is still possible to submit changes of the timelock duration of decreaseTimelock, but it won't have any effect (and trying to execute this change will revert).
+   102	/// @dev If a function is abdicated, it cannot be called no matter its timelock and what executableAt[data] contains. Otherwise, the minimum time at which a function can be called is the following:
+   103	/// min(
+   104	///     block.timestamp + timelock[selector],
+   105	///     executableAt[selector::_],
+   106	///     executableAt[decreaseTimelock::selector::newTimelock] + newTimelock
+   107	/// ).
+   108	/// @dev Nothing is checked on the timelocked data, so it could be not executable (function does not exist, argument encoding is wrong, function' conditions are not met, etc.), or clashing (e.g. increaseTimelock and decreaseTimelock for the same selector).
+   109	/// @dev Due to calldata costs, submissions with large padding that need to be revoked may require deploying a dedicated revoker contract with the sentinel role.
+   110	///
+   111	/// ABDICATION
+   112	/// @dev When a timelocked function is abdicated, it can't be called anymore.
+   113	/// @dev It is still possible to submit data for it or change its timelock, but it will not be executable / effective.
+   114	///
+   115	/// GATES
+   116	/// @dev Set to 0 to disable a gate.
+   117	/// @dev receiveSharesGate:
+   118	///     - Gates receiving shares.
+   119	///     - Can lock users out of getting back their shares deposited on an other contract.
+   120	///     - Can block all vault interactions if it reverts or consumes too much gas.
+   121	/// @dev sendSharesGate:
+   122	///     - Gates sending shares.
+   123	///     - Can lock users out of exiting the vault.
+   124	/// @dev receiveAssetsGate:
+   125	///     - Gates withdrawing assets from the vault.
+   126	///     - The vault itself (address(this)) is always allowed to receive assets, regardless of the gate configuration.
+   127	///     - Can lock users out of exiting the vault.
+   128	/// @dev sendAssetsGate:
+   129	///     - Gates depositing assets to the vault.
+   130	///     - This gate is not critical (cannot block users' funds), while still being able to gate supplies.
+   131	///
+   132	/// FEES
+   133	/// @dev Fees unit is WAD.
+   134	/// @dev This invariant holds for both fees: fee != 0 => recipient != address(0).
+   135	///
+   136	/// ROLES
+   137	/// @dev The owner cannot do actions that can directly hurt depositors. Though it can set the curator and sentinels.
+   138	/// @dev The curator cannot do actions that can directly hurt depositors without going through a timelock.
+   139	/// @dev Allocators can move funds between markets in the boundaries set by caps without going through timelocks. They can also set the liquidity adapter and data, which can prevent deposits and/or withdrawals (it cannot prevent "in-kind redemptions" with forceDeallocate though). Allocators also set the maxRate.
+   140	/// @dev Warning: if setIsAllocator is timelocked, removing an allocator will take time.
+   141	/// @dev Roles are not "two-step", so anyone can give a role to anyone, but it does not mean that they will exercise it.
+   142	///
+   143	/// MISC
+   144	/// @dev Zero checks are not systematically performed.
+   145	/// @dev No-ops are allowed.
+   146	/// @dev NatSpec comments are included only when they bring clarity.
+   147	/// @dev The contract uses transient storage.
+   148	/// @dev View calls made by this contract should not rely on the executableAt values.
+   149	/// @dev At creation, all settings are set to their default values. Notably, timelocks are zero which is useful to set up the vault quickly. Also, there are no gates so anybody can interact with the vault. To prevent that, the gates configuration can be batched with the vault creation.
+   150	contract VaultV2 is IVaultV2 {
+   151	    using MathLib for uint256;
+   152	    using MathLib for uint128;
+   153	    using MathLib for int256;
+   154	
+   155	    /* IMMUTABLE */
+   156	
+   157	    address public immutable asset;
+   158	    uint8 public immutable decimals;
+   159	    uint256 public immutable virtualShares;
+   160	
+   161	    /* ROLES STORAGE */
+   162	
+   163	    address public owner;
+   164	    address public curator;
+   165	    address public receiveSharesGate;
+   166	    address public sendSharesGate;
+   167	    address public receiveAssetsGate;
+   168	    address public sendAssetsGate;
+   169	    address public adapterRegistry;
+   170	    mapping(address account => bool) public isSentinel;
+   171	    mapping(address account => bool) public isAllocator;
+   172	
+   173	    /* TOKEN STORAGE */
+   174	
+   175	    string public name;
+   176	    string public symbol;
+   177	    uint256 public totalSupply;
+   178	    mapping(address account => uint256) public balanceOf;
+   179	    mapping(address owner => mapping(address spender => uint256)) public allowance;
+   180	    mapping(address account => uint256) public nonces;
+   181	
+   182	    /* INTEREST STORAGE */
+   183	
+   184	    uint256 public transient firstTotalAssets;
+   185	    uint128 public _totalAssets;
+   186	    uint64 public lastUpdate;
+   187	    uint64 public maxRate;
+   188	
+   189	    /* CURATION STORAGE */
+   190	
+   191	    mapping(address account => bool) public isAdapter;
+   192	    address[] public adapters;
+   193	    mapping(bytes32 id => Caps) internal caps;
+   194	    mapping(address adapter => uint256) public forceDeallocatePenalty;
+   195	
+   196	    /* LIQUIDITY ADAPTER STORAGE */
+   197	
+   198	    address public liquidityAdapter;
+   199	    bytes public liquidityData;
+   200	
+   201	    /* TIMELOCKS STORAGE */
+   202	
+   203	    mapping(bytes4 selector => uint256) public timelock;
+   204	    mapping(bytes4 selector => bool) public abdicated;
+   205	    mapping(bytes data => uint256) public executableAt;
+   206	
+   207	    /* FEES STORAGE */
+   208	
+   209	    uint96 public performanceFee;
+   210	    address public performanceFeeRecipient;
+   211	    uint96 public managementFee;
+   212	    address public managementFeeRecipient;
+   213	
+   214	    /* GETTERS */
+   215	
+   216	    function adaptersLength() external view returns (uint256) {
+   217	        return adapters.length;
+   218	    }
+   219	
+   220	    function totalAssets() external view returns (uint256) {
+   221	        (uint256 newTotalAssets,,) = accrueInterestView();
+   222	        return newTotalAssets;
+   223	    }
+   224	
+   225	    /// forge-lint: disable-next-item(mixed-case-function)
+   226	    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+   227	        return keccak256(abi.encode(DOMAIN_TYPEHASH, block.chainid, address(this)));
+   228	    }
+   229	
+   230	    function absoluteCap(bytes32 id) external view returns (uint256) {
+   231	        return caps[id].absoluteCap;
+   232	    }
+   233	
+   234	    function relativeCap(bytes32 id) external view returns (uint256) {
+   235	        return caps[id].relativeCap;
+   236	    }
+   237	
+   238	    function allocation(bytes32 id) external view returns (uint256) {
+   239	        return caps[id].allocation;
+   240	    }
+   241	
+   242	    /* MULTICALL */
+   243	
+   244	    /// @dev Useful for EOAs to batch admin calls.
+   245	    /// @dev Does not return anything, because accounts who would use the return data would be contracts, which can do the multicall themselves.
+   246	    function multicall(bytes[] calldata data) external {
+   247	        for (uint256 i = 0; i < data.length; i++) {
+   248	            (bool success, bytes memory returnData) = address(this).delegatecall(data[i]);
+   249	            if (!success) {
+   250	                assembly ("memory-safe") {
+   251	                    revert(add(32, returnData), mload(returnData))
+   252	                }
+   253	            }
+   254	        }
+   255	    }
+   256	
+   257	    /* CONSTRUCTOR */
+   258	
+   259	    constructor(address _owner, address _asset) {
+   260	        asset = _asset;
+   261	        owner = _owner;
+   262	        // forge-lint: disable-next-item(unsafe-typecast) safe because block.timestamp < 2**64.
+   263	        lastUpdate = uint64(block.timestamp);
+   264	        uint256 assetDecimals = IERC20(_asset).decimals();
+   265	        uint256 decimalOffset = uint256(18).zeroFloorSub(assetDecimals);
+   266	        // forge-lint: disable-next-item(unsafe-typecast) safe because assetDecimals + decimalOffset <= 18.
+   267	        decimals = uint8(assetDecimals + decimalOffset);
+   268	        virtualShares = 10 ** decimalOffset;
+   269	        emit EventsLib.Constructor(_owner, _asset);
+   270	    }
+   271	
+   272	    /* OWNER FUNCTIONS */
+   273	
+   274	    function setOwner(address newOwner) external {
+   275	        require(msg.sender == owner, ErrorsLib.Unauthorized());
+   276	        owner = newOwner;
+   277	        emit EventsLib.SetOwner(newOwner);
+   278	    }
+   279	
+   280	    function setCurator(address newCurator) external {
+   281	        require(msg.sender == owner, ErrorsLib.Unauthorized());
+   282	        curator = newCurator;
+   283	        emit EventsLib.SetCurator(newCurator);
+   284	    }
+   285	
+   286	    function setIsSentinel(address account, bool newIsSentinel) external {
+   287	        require(msg.sender == owner, ErrorsLib.Unauthorized());
+   288	        isSentinel[account] = newIsSentinel;
+   289	        emit EventsLib.SetIsSentinel(account, newIsSentinel);
+   290	    }
+   291	
+   292	    function setName(string memory newName) external {
+   293	        require(msg.sender == owner, ErrorsLib.Unauthorized());
+   294	        name = newName;
+   295	        emit EventsLib.SetName(newName);
+   296	    }
+   297	
+   298	    function setSymbol(string memory newSymbol) external {
+   299	        require(msg.sender == owner, ErrorsLib.Unauthorized());
+   300	        symbol = newSymbol;
+   301	        emit EventsLib.SetSymbol(newSymbol);
+   302	    }
+   303	
+   304	    /* TIMELOCKS FOR CURATOR FUNCTIONS */
+   305	
+   306	    /// @dev Will revert if the timelock value is type(uint256).max or any value that overflows when added to the block timestamp.
+   307	    function submit(bytes calldata data) external {
+   308	        require(msg.sender == curator, ErrorsLib.Unauthorized());
+   309	        require(executableAt[data] == 0, ErrorsLib.DataAlreadyPending());
+   310	
+   311	        // forge-lint: disable-next-item(unsafe-typecast) we explicitly want only the first bytes4.
+   312	        bytes4 selector = bytes4(data);
+   313	        // forge-lint: disable-next-item(unsafe-typecast) we explicitly want only the second bytes4.
+   314	        uint256 _timelock =
+   315	            selector == IVaultV2.decreaseTimelock.selector ? timelock[bytes4(data[4:8])] : timelock[selector];
+   316	        executableAt[data] = block.timestamp + _timelock;
+   317	        emit EventsLib.Submit(selector, data, executableAt[data]);
+   318	    }
+   319	
+   320	    function timelocked() internal {
+   321	        // forge-lint: disable-next-item(unsafe-typecast) we explicitly want only the first bytes4.
+   322	        bytes4 selector = bytes4(msg.data);
+   323	        require(executableAt[msg.data] != 0, ErrorsLib.DataNotTimelocked());
+   324	        require(block.timestamp >= executableAt[msg.data], ErrorsLib.TimelockNotExpired());
+   325	        require(!abdicated[selector], ErrorsLib.Abdicated());
+   326	        executableAt[msg.data] = 0;
+   327	        emit EventsLib.Accept(selector, msg.data);
+   328	    }
+   329	
+   330	    function revoke(bytes calldata data) external {
+   331	        require(msg.sender == curator || isSentinel[msg.sender], ErrorsLib.Unauthorized());
+   332	        require(executableAt[data] != 0, ErrorsLib.DataNotTimelocked());
+   333	        executableAt[data] = 0;
+   334	        // forge-lint: disable-next-item(unsafe-typecast) we explicitly want only the first bytes4.
+   335	        bytes4 selector = bytes4(data);
+   336	        emit EventsLib.Revoke(msg.sender, selector, data);
+   337	    }
+   338	
+   339	    /* CURATOR FUNCTIONS */
+   340	
+   341	    function setIsAllocator(address account, bool newIsAllocator) external {
+   342	        timelocked();
+   343	        isAllocator[account] = newIsAllocator;
+   344	        emit EventsLib.SetIsAllocator(account, newIsAllocator);
+   345	    }
+   346	
+   347	    function setReceiveSharesGate(address newReceiveSharesGate) external {
+   348	        timelocked();
+   349	        receiveSharesGate = newReceiveSharesGate;
+   350	        emit EventsLib.SetReceiveSharesGate(newReceiveSharesGate);
+   351	    }
+   352	
+   353	    function setSendSharesGate(address newSendSharesGate) external {
+   354	        timelocked();
+   355	        sendSharesGate = newSendSharesGate;
+   356	        emit EventsLib.SetSendSharesGate(newSendSharesGate);
+   357	    }
+   358	
+   359	    function setReceiveAssetsGate(address newReceiveAssetsGate) external {
+   360	        timelocked();
+   361	        receiveAssetsGate = newReceiveAssetsGate;
+   362	        emit EventsLib.SetReceiveAssetsGate(newReceiveAssetsGate);
+   363	    }
+   364	
+   365	    function setSendAssetsGate(address newSendAssetsGate) external {
+   366	        timelocked();
+   367	        sendAssetsGate = newSendAssetsGate;
+   368	        emit EventsLib.SetSendAssetsGate(newSendAssetsGate);
+   369	    }
+   370	
+   371	    /// @dev The no-op will revert if the registry now returns false for an already added adapter.
+   372	    function setAdapterRegistry(address newAdapterRegistry) external {
+   373	        timelocked();
+   374	
+   375	        if (newAdapterRegistry != address(0)) {
+   376	            for (uint256 i = 0; i < adapters.length; i++) {
+   377	                require(
+   378	                    IAdapterRegistry(newAdapterRegistry).isInRegistry(adapters[i]), ErrorsLib.NotInAdapterRegistry()
+   379	                );
+   380	            }
+   381	        }
+   382	
+   383	        adapterRegistry = newAdapterRegistry;
+   384	        emit EventsLib.SetAdapterRegistry(newAdapterRegistry);
+   385	    }
+   386	
+   387	    function addAdapter(address account) external {
+   388	        timelocked();
+   389	        require(
+   390	            adapterRegistry == address(0) || IAdapterRegistry(adapterRegistry).isInRegistry(account),
+   391	            ErrorsLib.NotInAdapterRegistry()
+   392	        );
+   393	        if (!isAdapter[account]) {
+   394	            adapters.push(account);
+   395	            isAdapter[account] = true;
+   396	        }
+   397	        emit EventsLib.AddAdapter(account);
+   398	    }
+   399	
+   400	    function removeAdapter(address account) external {
+   401	        timelocked();
+   402	        if (isAdapter[account]) {
+   403	            for (uint256 i = 0; i < adapters.length; i++) {
+   404	                if (adapters[i] == account) {
+   405	                    adapters[i] = adapters[adapters.length - 1];
+   406	                    adapters.pop();
+   407	                    break;
+   408	                }
+   409	            }
+   410	            isAdapter[account] = false;
+   411	        }
+   412	        emit EventsLib.RemoveAdapter(account);
+   413	    }
+   414	
+   415	    /// @dev This function requires great caution because it can irreversibly disable submit for a selector.
+   416	    /// @dev Existing pending operations submitted before increasing a timelock can still be executed at the initial executableAt.
+   417	    function increaseTimelock(bytes4 selector, uint256 newDuration) external {
+   418	        timelocked();
+   419	        require(selector != IVaultV2.decreaseTimelock.selector, ErrorsLib.AutomaticallyTimelocked());
+   420	        require(newDuration >= timelock[selector], ErrorsLib.TimelockNotIncreasing());
+   421	
+   422	        timelock[selector] = newDuration;
+   423	        emit EventsLib.IncreaseTimelock(selector, newDuration);
+   424	    }
+   425	
+   426	    function decreaseTimelock(bytes4 selector, uint256 newDuration) external {
+   427	        timelocked();
+   428	        require(selector != IVaultV2.decreaseTimelock.selector, ErrorsLib.AutomaticallyTimelocked());
+   429	        require(newDuration <= timelock[selector], ErrorsLib.TimelockNotDecreasing());
+   430	
+   431	        timelock[selector] = newDuration;
+   432	        emit EventsLib.DecreaseTimelock(selector, newDuration);
+   433	    }
+   434	
+   435	    function abdicate(bytes4 selector) external {
+   436	        timelocked();
+   437	        abdicated[selector] = true;
+   438	        emit EventsLib.Abdicate(selector);
+   439	    }
+   440	
+   441	    function setPerformanceFee(uint256 newPerformanceFee) external {
+   442	        timelocked();
+   443	        require(newPerformanceFee <= MAX_PERFORMANCE_FEE, ErrorsLib.FeeTooHigh());
+   444	        require(performanceFeeRecipient != address(0) || newPerformanceFee == 0, ErrorsLib.FeeInvariantBroken());
+   445	
+   446	        accrueInterest();
+   447	
+   448	        // forge-lint: disable-next-item(unsafe-typecast) safe because 2**96 > MAX_PERFORMANCE_FEE.
+   449	        performanceFee = uint96(newPerformanceFee);
+   450	        emit EventsLib.SetPerformanceFee(newPerformanceFee);
+   451	    }
+   452	
+   453	    function setManagementFee(uint256 newManagementFee) external {
+   454	        timelocked();
+   455	        require(newManagementFee <= MAX_MANAGEMENT_FEE, ErrorsLib.FeeTooHigh());
+   456	        require(managementFeeRecipient != address(0) || newManagementFee == 0, ErrorsLib.FeeInvariantBroken());
+   457	
+   458	        accrueInterest();
+   459	
+   460	        // forge-lint: disable-next-item(unsafe-typecast) safe because 2**96 > MAX_MANAGEMENT_FEE.
+   461	        managementFee = uint96(newManagementFee);
+   462	        emit EventsLib.SetManagementFee(newManagementFee);
+   463	    }
+   464	
+   465	    function setPerformanceFeeRecipient(address newPerformanceFeeRecipient) external {
+   466	        timelocked();
+   467	        require(newPerformanceFeeRecipient != address(0) || performanceFee == 0, ErrorsLib.FeeInvariantBroken());
+   468	
+   469	        accrueInterest();
+   470	
+   471	        performanceFeeRecipient = newPerformanceFeeRecipient;
+   472	        emit EventsLib.SetPerformanceFeeRecipient(newPerformanceFeeRecipient);
+   473	    }
+   474	
+   475	    function setManagementFeeRecipient(address newManagementFeeRecipient) external {
+   476	        timelocked();
+   477	        require(newManagementFeeRecipient != address(0) || managementFee == 0, ErrorsLib.FeeInvariantBroken());
+   478	
+   479	        accrueInterest();
+   480	
+   481	        managementFeeRecipient = newManagementFeeRecipient;
+   482	        emit EventsLib.SetManagementFeeRecipient(newManagementFeeRecipient);
+   483	    }
+   484	
+   485	    function increaseAbsoluteCap(bytes memory idData, uint256 newAbsoluteCap) external {
+   486	        timelocked();
+   487	        bytes32 id = keccak256(idData);
+   488	        require(newAbsoluteCap >= caps[id].absoluteCap, ErrorsLib.AbsoluteCapNotIncreasing());
+   489	
+   490	        caps[id].absoluteCap = newAbsoluteCap.toUint128();
+   491	        emit EventsLib.IncreaseAbsoluteCap(id, idData, newAbsoluteCap);
+   492	    }
+   493	
+   494	    function decreaseAbsoluteCap(bytes memory idData, uint256 newAbsoluteCap) external {
+   495	        bytes32 id = keccak256(idData);
+   496	        require(msg.sender == curator || isSentinel[msg.sender], ErrorsLib.Unauthorized());
+   497	        require(newAbsoluteCap <= caps[id].absoluteCap, ErrorsLib.AbsoluteCapNotDecreasing());
+   498	
+   499	        // forge-lint: disable-next-item(unsafe-typecast) safe because newAbsoluteCap <= absoluteCap < 2**128.
+   500	        caps[id].absoluteCap = uint128(newAbsoluteCap);
+   501	        emit EventsLib.DecreaseAbsoluteCap(msg.sender, id, idData, newAbsoluteCap);
+   502	    }
+   503	
+   504	    function increaseRelativeCap(bytes memory idData, uint256 newRelativeCap) external {
+   505	        timelocked();
+   506	        bytes32 id = keccak256(idData);
+   507	        require(newRelativeCap <= WAD, ErrorsLib.RelativeCapAboveOne());
+   508	        require(newRelativeCap >= caps[id].relativeCap, ErrorsLib.RelativeCapNotIncreasing());
+   509	
+   510	        // forge-lint: disable-next-item(unsafe-typecast) safe because WAD < 2**128.
+   511	        caps[id].relativeCap = uint128(newRelativeCap);
+   512	        emit EventsLib.IncreaseRelativeCap(id, idData, newRelativeCap);
+   513	    }
+   514	
+   515	    function decreaseRelativeCap(bytes memory idData, uint256 newRelativeCap) external {
+   516	        bytes32 id = keccak256(idData);
+   517	        require(msg.sender == curator || isSentinel[msg.sender], ErrorsLib.Unauthorized());
+   518	        require(newRelativeCap <= caps[id].relativeCap, ErrorsLib.RelativeCapNotDecreasing());
+   519	
+   520	        // forge-lint: disable-next-item(unsafe-typecast) safe because WAD < 2**128.
+   521	        caps[id].relativeCap = uint128(newRelativeCap);
+   522	        emit EventsLib.DecreaseRelativeCap(msg.sender, id, idData, newRelativeCap);
+   523	    }
+   524	
+   525	    function setForceDeallocatePenalty(address adapter, uint256 newForceDeallocatePenalty) external {
+   526	        timelocked();
+   527	        require(newForceDeallocatePenalty <= MAX_FORCE_DEALLOCATE_PENALTY, ErrorsLib.PenaltyTooHigh());
+   528	        forceDeallocatePenalty[adapter] = newForceDeallocatePenalty;
+   529	        emit EventsLib.SetForceDeallocatePenalty(adapter, newForceDeallocatePenalty);
+   530	    }
+   531	
+   532	    /* ALLOCATOR FUNCTIONS */

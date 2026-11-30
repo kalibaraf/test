@@ -1,0 +1,1500 @@
+
+Cantina Managed
+
+10
+
+November 19, 2026
+
+ratifiers compatible with offers naming their root ratifier; where both roles are supported, distinguish
+the root validation entrypoint or configuration explicitly.
+3.2.10
+
+Midnight risk controls lack directional timelocks
+
+Severity: Low Risk.
+Context: MidnightAdapter.sol#L168-L172, MidnightAdapter.sol#L195-L201, MidnightAdapter.sol#L203L208.
+Description: setMinRate and setNoSalesWithShortfall allow the curator to relax trading constraints immediately. Neither calls timelocked() , so configuring a delay or abdicating their selectors
+does not constrain these setters. Depositors cannot rely on an exit window before the minimum rate
+is lowered or shortfall sales are enabled.
+
+T
+
+The buy callback checks the resulting market's blended rate against minRate . The ordinary sale
+callback permits a shortfall only when noSalesWithShortfall is false and the resulting rate remains
+above minRate . Immediately relaxing these settings therefore permits lower-yield purchases or
+larger sale shortfalls under existing trading authorizations. Changing a setting alone does not execute
+a trade, and allocation caps remain applicable.
+
+AF
+
+Conversely, setMaxTtm timelocks both directions, unnecessarily delaying reductions in the permitted
+maturity of new purchases. A directional policy would preserve notice for risk increases while allowing
+immediate tightening:
+Parameter
+
+Current behavior
+
+Immediate
+changes
+
+Timelocked changes
+
+minRate
+
+Both directions immediate
+Both directions immediate
+
+Increase
+Set true
+
+Decrease
+Set false
+
+Both directions timelocked
+Both directions immediate
+
+Decrease
+Either direction
+
+Increase
+None
+
+noSalesWith
+Shortfall
+maxTtm
+noSalesBelowFace
+
+DR
+
+Value
+
+Keeping noSalesBelowFaceValue immediate preserves flexibility to exit below face value. For markets
+without forceSellable , the separate shortfall and minimum-rate checks would still constrain these
+exits.
+Recommendation: Split the affected setters into directional functions: immediate curator-authorized
+increaseMinRate , decreaseMaxTtm , and enabling of noSalesWithShortfall ; timelocked decrease
+MinRate , increaseMaxTtm , and disabling of noSalesWithShortfall . Retire the unrestricted relaxation paths so they cannot bypass configured delays or abdication. Keep setNoSalesBelowFaceValue
+immediate in both directions.
+3.2.11
+
+Rounding carried value up breaks the blended buy-rate lower bound
+
+Severity: Low Risk.
+Context: MidnightAdapter.sol#L376-L381.
+Description: onBuy can store a rate below both the existing rate and the effective net rate of
+the purchase. Consequently, a buy can revert with BuyRateTooLow() even when both input rates
+meet minRate . The cause is rounding the existing position's amortized value up before deriving the
+blended rate.
+For existing net credit Q > 0, bought net credit q > 0, payment p > 0, remaining maturity ∆tm > 0
+and W = 1018 , write the existing rate as rQ and the purchase rate as rq = (q − p)W /(p∆tm ). With exact
+arithmetic, the combined amortized value and rate are.
+
+Cantina Managed
+
+11
+
+November 19, 2026
+
+A0 =
+
+QW
++ p,
+W + rQ ∆tm
+
+r∗ =
+
+(Q + q − A0 )W
+.
+A0 ∆tm
+
+Equivalently,
+W + r∗ ∆tm =
+
+Q+q
+Q
+q
+W +rQ ∆tm + W +rq ∆tm
+
+.
+
+This is a credit-weighted harmonic mean of the shifted rates W + r∆tm , rather than of the rates
+themselves. In a weighted signed harmonic-mean formulation, additions carry positive credit weights
+and removals carry negative weights. This buy combines two positive weights and positive shifted
+rates, so the usual between-inputs property applies: min(rQ , rq ) ≤ r∗ ≤ max(rQ , rq ). Negative weights
+would not generally preserve that property; none are needed for this counterexample.
+The implementation replaces A0 with A = A0 + δ, where.
+$$ \delta=\left\lceil\frac{QW}{W+r_Q\Delta t_m}\right\rceil- \frac{QW}{W+r_Q\Delta t_m}\in[0,1). $$.
+
+
+rnew = r∗ −
+
+T
+
+Its stored rate is therefore.
+
+δ(Q + q)W
+.
+∆tm A0 (A0 + δ)
+
+AF
+
+The subtracted term can break the integer lower bound rnew ≥ min(rQ , brq c). Flooring the exact
+mean alone would preserve that bound. The upper bound rnew ≤ max(rQ , brq c) survives because both
+rounding operations decrease the rate.
+The intermediate value error is less than one asset base unit per callback, but its effect on the rate
+depends on position size and time to maturity. Even a one-unit rate decrease can reject a buy at the
+configured threshold. Rejection is atomic and does not persist the lower rate; buys with enough rate
+headroom remain possible.
+
+3.3
+
+Example
+
+DR
+
+An exact-integer arithmetic reproduction uses W = 1018 and the following callback state and inputs,
+all asset and credit amounts in base units:
+Quantity
+
+Value
+
+Existing net credit Q
+Existing rate rQ
+Remaining maturity ∆tm
+Bought net credit q
+Paid assets p
+Effective purchase rate rq
+
+1,002
+1,000,000,000
+1,000,000 seconds
+1,001
+1,000
+1,000,000,000
+
+Both input rates are equal, so their exact shifted harmonic mean gives r∗ = 1,000,000,000. The callback
+instead computes.
+
+A=
+
+
+1,002,000
++ 1,000 = 2,001,
+1,001
+
+(2,003 − 2,001)1018
+rnew =
+2,001 · 106
+
+
+
+= 999,500,249.
+
+With minRate = 1_000_000_000 , the buy reverts although both input rates meet the threshold. With
+minRate = 0 , the calculation passes the rate check and stores a rate below both inputs, provided
+the remaining callback checks pass.
+
+Cantina Managed
+
+12
+
+November 19, 2026
+
+The existing state is arithmetically consistent with first buying 1,002 net credit for 1,000 assets at
+2,000,000 seconds to maturity, producing exactly the stated stored rate, then waiting 1,000,000
+seconds. This specifies net amounts rather than a constructed ratified offer.
+
+3.4
+
+Recommendation
+
+Compute the exact rational blended rate and round down only once. With the WAD-scaled accumulation
+factor D = W + rQ ∆tm , the exact carried value is QW /D. Substitution into the blended-rate expression
+gives.
+
+r∗ =
+
+
+(Q + q − p)D − QW W
+(Q + q − (QW /D + p)) W
+=
+.
+(QW /D + p) ∆tm
+(QW + pD)∆tm
+
+Set.
+
+X = (Q + q − p)D − QW,
+
+Y = (QW + pD)∆tm ,
+
+rnew =
+
+XW
+Y
+
+
+.
+
+T
+
+This is the tightest integer underestimate of the exact blended rate and guarantees.
+min(rQ , brq c) ≤ rnew ≤ max(rQ , brq c),
+
+0 ≤ r∗ − rnew < 1.
+
+AF
+
+In particular, equal integer input rates are preserved exactly. Use a full-precision multiply-divide
+implementation, such as Solady's FixedPointMathLib.fullMulDiv , which computes the floor using
+a 512-bit product. The current MathLib.mulDivDown cannot handle an overflowing intermediate
+product.
+
+DR
+
+// All operands below are uint256; D is WAD-scaled.
+uint256 Q = uint256(newNetCredit) - boughtNetCredit;
+uint256 q = boughtNetCredit;
+uint256 p = paidAssets;
+uint256 dt = ttm;
+uint256 rQ = uint256(_marketData.rate);
+uint256 D = WAD + rQ * dt;
+uint256 x = (Q + q - p) * D - Q * WAD;
+uint256 y = (Q * WAD + p * D) * dt;
+
+uint256 r_ = FixedPointMathLib.fullMulDiv(x, WAD, y).toUint64();
+require(r_ >= minRate, BuyRateTooLow());
+
+Under the callback's bounds, Q + q ≤ 2128 − 1, 0 ≤ p ≤ q, rQ ≤ 264 − 1 and 0 < ∆tm ≤ 232 − 1, both X
+and Y fit in uint256 . The denominator is positive whenever Q > 0 or p > 0. The product XW can
+require approximately 284 bits, so the final multiply-divide must use full precision. Keep the checked
+uint64 cast for excessively high resulting rates.
+The expression also handles zero payment without defining rq : a positive-credit, zero-payment purchase against existing credit remains well-defined, while a zero-credit, zero-payment callback preserves rQ exactly when existing credit is positive. If Q = p = 0 and q > 0, the rate is undefined and
+the zero denominator reverts, as in the current calculation. Retain the existing accrual, net-credit
+synchronization and cap checks. Verify the resulting valuation rounding against the adapter's accounting policy: an underestimated rate overestimates the exact discounted value, so restoring the
+rate bounds alone does not establish exact cost-basis conservation. Cover equal-rate inputs with
+nonintegral carried value, zero payment, and minRate at the intended boundary.
+Footnote: a stronger integer lower bound: The stronger target rnew ≥ min(rQ , drq e) cannot always
+coexist with underestimating the exact blended rate. For rQ = 2, rq = 1.2 and scaled capital weights in
+the ratio 1 : 9, the exact mean is r∗ = 1.28, whereas this lower bound requires rnew ≥ 2.
+These example rates are raw WAD-scaled units per second: 2 means 2 · 10−18 s−1 , rather than 200% per
+second. The fractional 1.2 is an exact derived rate, not a value stored in an integer field. The same
+counterexample holds at ordinary yields by adding any integer K to both input rates while holding the
+Cantina Managed
+
+13
+
+November 19, 2026
+
+capital-weight ratio fixed: the exact mean becomes K + 1.28 and the stronger lower bound becomes
+K + 2. Nevertheless, one raw rate unit corresponds to only 3.1536 · 10−9 percentage points of simple
+annual yield over 365 days. This footnote concerns integer-bound semantics and threshold behavior,
+not a material yield difference by itself; it does not change the larger rate error possible from the
+original carried-value rounding.
+If this stronger invariant is desired, clamp the final floor of the exact mean:
+L = min(rQ , drq e),
+
+rnew = max(br∗ c, L) .
+
+Since L ≤ dr∗ e, this guarantees.
+min(rQ , drq e) ≤ rnew ≤ max(rQ , brq c),
+
+|rnew − r∗ | < 1.
+
+The result may round above the exact mean, decreasing discounted value; that tradeoff is necessary
+for the stronger bound.
+
+T
+
+Footnote: rates exceeding the uint64 limit: The rate is WAD-scaled per second because it multiplies
+remaining maturity in seconds. Its largest representable value is.
+264 − 1
+= 18.446744073709551615 s−1 ,
+W
+
+AF
+
+or approximately 1,844.67% per second and 58.17 billion percent simple annual yield over 365 days.
+The checked cast reverts exactly when br∗ c > 264 − 1, equivalently r∗ ≥ 264 in raw WAD units. For a
+fresh position with Q = 0 and positive payment, this condition becomes.
+r∗ =
+
+(q − p)W
+≥ 264 .
+p∆tm
+
+Two arithmetic examples, with credit and payment in base units, are:
+Payment p
+
+Remaining maturity ∆tm
+
+Floored raw rate
+
+20
+50,000,000
+
+1
+1
+
+1 second
+30 days (2,592,000
+seconds)
+
+19,000,000,000,000,000,000
+Reverts
+19,290,123,070,987,654,320
+Reverts
+
+DR
+
+Bought net credit q
+
+Cast result
+
+The second example yields approximately 19.2901 s−1 despite the longer maturity: the much larger
+credit-to-payment ratio compensates for the additional time. Both examples fit the amount bounds
+and produce a uint256 result, but exceed uint64 . Against existing credit, the blended rate also
+depends on the existing capital weight; an individually excessive purchase rate need not make the
+combined rate overflow. Ordinary lending yields are far below the limit. These are integer-arithmetic
+examples, not executed ratified offers; actual reachability additionally depends on approved prices,
+fees and the other callback checks.
+
+3.5
+3.5.1
+
+Gas Optimization
+durations in the factory contract could be packed
+
+Severity: Gas Optimization.
+Context: MidnightAdapterFactory.sol#L17.
+Description/Recommendation: Just like the Midnight adapter implementation where the provided
+durations to the constructor is packed into an immutable parameters, the same pattern can be used
+in the factory contract. This would allow a cheaper adapter creation. It will save on:
+• Storage reads and memory manipulation.
+• Packing would only be performed once at the factory level versus for all adapter creations.
+One would pass the packed duration and its length from the factory to the adapters.
+Cantina Managed
+
+14
+
+November 19, 2026
+
+3.6
+
+Informational
+
+3.6.1
+
+Duplicate inherited functions
+
+Severity: Informational.
+Context: IMidnightAdapter.sol#L24, IMidnightAdapter.sol#L126-L152.
+Description/Recommendation: The following functions are duplicated from the parent interfaces
+and can be removed from IMidnightAdapterBase :
+• realAssets
+• isRatified
+• allocate
+• deallocate
+• onBuy
+
+3.6.2
+
+T
+
+• onSell
+Divergence in adapter cap id derivation
+
+Severity: Informational.
+
+AF
+
+Context: MidnightAdapter.sol#L53, MidnightAdapter.sol#L413.
+
+Description: For the self-checked adapter duration cap id derivation on is using the prefix duration
+to derive the id :
+keccak256(abi.encode("duration", address(this), packedDurations.get(i)));
+
+DR
+
+This is in contrast to the id derivation for the other adapters where the address of the adapter is also
+used. An example is the following id derivation in MorphoMarketV1AdapterV2 :
+keccak256(abi.encode("this/marketParams", address(this), marketParams));
+
+Recommendation: For consistency add this/ to the current prefix:
+diff --git a/src/adapters/MidnightAdapter.sol b/src/adapters/MidnightAdapter.sol
+index 203a530b..64171c60 100644
+- -- a/src/adapters/MidnightAdapter.sol
++ ++ b/src/adapters/MidnightAdapter.sol
+@@ -50,7 +50,7 @@ contract MidnightAdapter is IMidnightAdapterStaticTyping {
+/// @dev Durations that can be used to cap the time to maturity.
+/// @dev A duration of 0 can effectively always be used, through adapterId,
+,→
+since it means capping all midnight markets.
+/// @dev Sorted in ascending order.
+/// @dev The caps of a duration are the vault's caps of the id
+,→
+keccak256(abi.encode("duration", adapter, duration)).
++
+/// @dev The caps of a duration are the vault's caps of the id
+,→
+keccak256(abi.encode("this/duration", adapter, duration)).
+/// @dev The vault's allocation of this id stays zero: the adapter enforces
+,→
+these caps itself on buys.
+bytes32 public immutable packedDurations;
+uint256 public immutable durationsLength;
+@@ -410,7 +410,7 @@ contract MidnightAdapter is IMidnightAdapterStaticTyping {
+uint256[] memory allocations =
+,→
+durationAllocations(affectedDurationCount);
+uint256 totalAssets = IVaultV2(parentVault).firstTotalAssets();
+
+Cantina Managed
+
+15
+
+November 19, 2026
+
+,→
+
++
+,→
+
+for (uint256 i; i < affectedDurationCount; i++) {
+bytes32 id = keccak256(abi.encode("duration", address(this),
+packedDurations.get(i)));
+bytes32 id = keccak256(abi.encode("this/duration", address(this),
+packedDurations.get(i)));
+require(allocations[i] <= IVaultV2(parentVault).absoluteCap(id),
+,→
+DurationAbsoluteCapExceeded());
+uint256 relativeCap = IVaultV2(parentVault).relativeCap(id);
+require(
+
+ℹ Note:
+In general it might have been a better choice to have used the keyword adapter/...
+instead of this/...
+
+3.6.3
+
+Minor issues
+
+T
+
+Severity: Informational.
+Context: MidnightAdapterFactory.sol#L36, MidnightAdapter.sol#L60-L61, MidnightAdapter.sol#L90,
+MidnightAdapter.sol#L236-L244, MidnightAdapter.sol#L292.
+
+AF
+
+Description/Recommendation:
+
+1. MidnightAdapter.sol#L60-L61: typo, overriden → overridden .
+
+2. MidnightAdapter.sol#L60-L61: Use explicit visibility for the transient storage parameters. If
+internal visibility is needed tag them as such:
+T internal transient x;
+
+DR
+
+3. MidnightAdapter.sol#L90: Document that this line is needed to allow the adapter to self-ratify
+its own offers as a maker on Midnight. The current ratification scheme uses delegation to subratifiers.
+4. MidnightAdapter.sol#L86: For consistency, it might be useful to save the msg.sender to the
+constructor as an immutable called factory just like the there adapter implementations such
+as MorphoMarketV1AdapterV2 .
+5. MidnightAdapter.sol#L291-L300: Checking msg.sig would be redundant here (if checked) since
+the adapter never enters into the parent vault and entering and allocation are the only possible
+paths that would call the allocate endpoint of the adapter. It might be useful to document
+this fact in a comment.
+6. MidnightAdapter.sol#L292: It is redundant currently but to future proof it might make sense to
+check that selector == IVaultV2.allocate.selector .
+7. MidnightAdapterFactory.sol#L36: To make sure that the correct implementation of VaultV2 is
+used. One can check that parentVault is deployed by the VaultV2Factory .
+8. MidnightAdapter.sol#L237-L244: Unlike other setters that only would revert if an unauthorised
+entity calls them, the setConsumed endpoint call could fail if the current group consumption
+on midnight is greater than the amount provided to this call. To avoid this issue, it might make
+sense to only call the midnight endpoint if the value is greater or turn this endpoint into an
+increase consumption endpoint. All this would depend on the design decision and potential use
+cases that Morpho has in mind.
+3.6.4
+
+Represent Midnight credit sale policies with a per-market enum
+
+Severity: Informational.
+Context: IMidnightAdapter.sol#L19, MidnightAdapter.sol#L81-L82, MidnightAdapter.sol#L448-L459.
+Cantina Managed
+
+16
+
+November 19, 2026
+
+Description:
+
+MidnightAdapter expresses sale policy through two adapter-wide flags, noSales
+
+BelowFaceValue and noSalesWithShortfall , and the per-market flag forceSellable . The intended
+
+policy order, from most restrictive to least restrictive, is:
+flowchart LR
+A["NoSalesBelowFaceValue<br/>Proceeds at least net face value"]
+B["NoSalesWithShortfall<br/>Proceeds at least amortized value"]
+C["NoSalesBelowMinRate<br/>Allow shortfalls within remaining-position rate
+,→
+floor"]
+D["ForceSellable<br/>Allow arbitrary sale loss"]
+A -->|Relax policy| B
+B -->|Relax policy| C
+C -->|Relax policy| D
+
+T
+
+These are alternative policies, but independent booleans obscure their precedence. In the current
+implementation, forceSellable skips the shortfall and minimum-rate checks while the face-value
+check remains unconditional. Thus, enabling forceSellable does not allow a below-face-value sale
+while noSalesBelowFaceValue remains true. Conversely, noSalesWithShortfall has no effect while
+forceSellable is true. Operators must reason about combinations of global and market settings to
+determine the effective policy.
+
+AF
+
+NoSalesBelowMinRate represents the existing mode in which all three flags are false: shortfalls are
+allowed subject to the remaining-credit and minRate checks, with a corresponding rate reduction.
+Here, the rate floor applies to the remaining position after absorbing the shortfall, rather than to the
+sale price itself.
+
+Recommendation: Replace the flags with one salePolicy enum field in marketData[marketId] ,
+making the selected policy explicit:
+
+DR
+
+enum SalePolicy {
+NoSalesBelowFaceValue,
+NoSalesWithShortfall,
+NoSalesBelowMinRate,
+ForceSellable
+}
+
+Dispatch onSell checks from this field: enforce the net face-value floor in NoSalesBelowFaceValue
+and the amortized-value floor in NoSalesWithShortfall . In NoSalesBelowMinRate , allow shortfalls
+only when the remaining credit can absorb them and the recomputed rate remains at least minRate ;
+retain the existing rate adjustment. In ForceSellable , skip these sale-loss constraints and the rate
+adjustment. Preserve the purchase prohibition for ForceSellable .
+Treat moving the global flags into per-market policy as an intentional configuration change. Define initialization and any adapter-wide default explicitly; the zero-valued enum above selects the
+strictest policy. Preserve the policy when removing an empty market, as the current code preserves
+forceSellable .
+Emit the old and new policy on updates. Preserve curator authority and the current timelocked entry
+into force-sale mode and curator/sentinel exit; replacing these functions with a generic setter must
+not allow an immediate transition into ForceSellable .
+3.6.5
+
+Depositors can time entry ahead of early Midnight withdrawals
+
+Severity: Informational.
+Context: MidnightAdapter.sol#L260.
+Description: The adapter values credits at a discount until maturity, even when borrowers have repaid
+and the credits can already be withdrawn at face value. Anyone can call withdrawToVault to collect
+these repayments, realizing the remaining discount as yield.
+
+Cantina Managed
+
+17
+
+November 19, 2026
+
+A depositor can enter just before calling this function and share in the yield as it accrues. Making the
+function permissioned would leave a similar opportunity: the depositor could front-run an operator's
+withdrawal in the public mempool. Neither case requires a malicious operator.
+The depositor must keep capital in the vault to benefit. The firstTotalAssets snapshot prevents a
+deposit, withdrawal of credits, and immediate realization of the gain in one transaction. Later accruals
+distribute the gain gradually, subject to maxRate . The vault receives full face value for the credits;
+the concern is who shares in the yield and when.
+Recommendation: Document this behavior and account for it when choosing maxRate . Permissioning withdrawToVault alone would not prevent deposit front-running. If withdrawals are permissioned,
+submitting them privately can reduce that opportunity. Reserving the yield for earlier holders would
+require changes to deposit or yield accounting.
+3.6.6
+
+Rate-rounding bias shifts yield recognition between shareholder cohorts
+
+Severity: Informational.
+
+T
+
+Context: MidnightAdapter.sol#L376-L381.
+
+AF
+
+Description: onBuy underestimates the blended rate, inflating present value and advancing yield
+recognition. Since vault entry and exit use accrued assets, this can favor exiting shareholders. Reversing the rounding would suppress value and could favor new depositors instead; upward rounding
+is a proposed alternative, not current buy behavior.
+For existing credit Q at rate rQ , bought credit q, payment p, remaining maturity ∆tm > 0 and C = Q + q,
+the exact blend is.
+A∗ =
+
+QW
++ p,
+W + rQ ∆tm
+
+r∗ =
+
+(C − A∗ )W
+,
+A∗ ∆tm
+
+W = 1018 .
+
+Assuming A∗ > 0 and no overflow, storing r = r∗ + η introduces the unrounded valuation error.
+
+DR
+
+CW
+A∗ η∆tm
+− A∗ = −
+.
+W + r∆tm
+W + r∆tm
+
+A rate underestimate therefore overstates value; an overestimate understates it. The current carriedvalue ceiling adds further upward bias. Final asset rounding can mask, but does not eliminate, these
+errors.
+Errors accumulate across fills at a fixed timestamp. For fill credit qi , payment pi and unrounded post-fill
+value Vi , define ei = Vi − Vi−1 − pi . Then.
+
+Vk −
+
+V0 +
+
+!
+
+k
+X
+
+pi
+
+=
+
+i=1
+
+k
+X
+
+ei .
+
+i=1
+
+Flooring each exact blend gives ei ≥ 0; ceiling gives ei ≤ 0. For nonnegative rates and buys at no loss,
+
+
+Q+
+
+P
+
+j≤i qj
+
+|ei | <
+
+W
+
+
+
+∆tm
+.
+
+Thus partitioning the same purchase can change valuation. This bound applies to exact-rate rounding;
+current code also incurs the carried-value ceiling. Rate bounds, trade sizes and execution controls
+limit accumulation.
+Ignoring fees and virtual shares, the conditional shareholder transfers are:
+• Recognized inflation E lets an exiting holder of fraction f collect approximately f E extra.
+• Suppressing intended value B to B − E lets a depositor of D acquire fraction D/(B − E + D).
+Subsequent recovery of E transfers approximately DE/(B −E +D) to that depositor from existing
+holders.
+Cantina Managed
+
+18
+
+November 19, 2026
+
+The second case requires induced undervaluation and later recovery; ordinary amortization is not itself
+an exploit. Neither direction creates credit or liquidity. The vault snapshot and maxRate constrain
+recognition: a positive snapshot freezes accrual within the transaction, and increases are rate-capped
+while decreases have no symmetric cap.
+Recommendation: Neither final rounding direction alone protects all shareholder cohorts. Further
+analysis is needed as well as more detailed documentation of the rounding direction policy used.
+
+DR
+
+AF
+
+T
+
+Verify entry and exit across transaction boundaries with snapshots, maxRate , fees and liquidity.
+Delayed recognition can favor entering holders just as inflated recognition can favor exiting holders.
+
+Cantina Managed
+
+19
+
+November 19, 2026
+
+
+================================================================================
+PDF: audits/2026-10-12-midnight-adapter-trustsec-draft.pdf
+================================================================================
+Smart Contract Audit
+
+Morpho – MidnightAdapter
+23/10/2026
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Executive summary
+2, Medium
+FINDINGS
+
+Category
+Audited file count
+Auditor
+
+5, Low
+
+Time period
+
+Vault
+9
+Trust
+HollaDieWaldfee
+12/10/2026
+23/10/2026
+
+Findings
+Severity
+High
+Medium
+Low
+
+Total
+0
+0
+5
+
+Open
+0
+0
+5
+
+Fixed
+0
+0
+0
+
+Acknowledged
+0
+0
+0
+
+Centralization score
+
+Centralized
+
+Decentralized
+
+Signature
+
+Digitally
+signed by
+Trust
+Date:
+2026.10.23
+17:19:14
++03'00'
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+EXECUTIVE SUMMARY
+
+1
+
+DOCUMENT PROPERTIES
+
+4
+
+Versioning
+
+4
+
+Contact
+
+4
+
+INTRODUCTION
+
+5
+
+Scope
+
+5
+
+Repository details
+
+5
+
+About TrustSec
+
+5
+
+About the Auditors
+
+5
+
+Disclaimer
+
+6
+
+Methodology
+
+6
+
+QUALITATIVE ANALYSIS
+
+7
+
+FINDINGS
+
+8
+
+Low severity findings
+8
+TRST-L-1 A user’s force-deallocate offer can be used by anyone to exit at the user’s expense
+8
+TRST-L-2 Shared cap ids add up Midnight face value and other adapters’ current assets
+9
+TRST-L-3 Relative caps compare Midnight face value with total assets in book value
+10
+TRST-L-4 take() does not bound the settlement and continuous fees
+11
+TRST-L-5 setMinRate() is not timelocked, allowing zero-rate positions with an expected nominal
+loss
+12
+Previously known findings
+TRST-PR-1 Tokens that cap and decrease the maximum allowance can block the adapter
+
+14
+14
+
+Additional recommendations
+15
+TRST-R-1 MidnightAdapterFactory uses the same durations for all adapters
+15
+TRST-R-2 Unused maturity bits should be reallocated to the rate
+15
+TRST-R-3 Interest accrual in forceDeallocate() path is unnecessary
+16
+TRST-R-4 createMidnightAdapter() can be front-run to make the transaction revert
+16
+TRST-R-5 setIsRootRatified() should use nonce protection since roots are managed by multiple
+parties
+17
+TRST-R-6 setIsRootRatifiedWithSig() signatures can be submitted by other authorized parties
+17
+TRST-R-7 Global minRate should be replaced with a minimum rate curve keyed on time to maturity
+18
+TRST-R-8 Coding style improvements
+19
+TRST-R-9 revoke() prevents no-ops
+19
+TRST-R-10 Cap ids could be made configurable by the curator
+20
+TRST-R-11 Documentation improvements
+21
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+TRST-R-12 isRatified() does not validate the offer’s Midnight address
+TRST-R-13 Buy-side re-entrancy safety of onBuy() relies on undocumented assumptions
+TRST-R-14 The rate rounding in onBuy() and onSell() should be documented
+TRST-R-15 Decreasing maxTtm should not be timelocked
+
+21
+21
+23
+23
+
+Centralization risks
+TRST-CR-1 Curator
+TRST-CR-2 Allocator
+TRST-CR-3 Sentinel
+TRST-CR-4 Skim recipient
+
+24
+24
+24
+25
+25
+
+Systemic risks
+TRST-SR-1 Token risks and assumptions
+TRST-SR-2 MidnightAdapter depends on Morpho Midnight and VaultV2
+TRST-SR-3 MidnightAdapterRateRatifierV1 and MidnightAdapter use simple instead of
+compounded interest
+
+26
+26
+26
+26
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Document properties
+Versioning
+Version
+0.1
+
+Contact
+Trust
+trust@trust-security.xyz
+
+Date
+23/10/2026
+
+Description
+Client report
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Introduction
+TrustSec has conducted an audit at the customer's request. The audit is focused on uncovering
+security issues and additional bugs contained in the code defined in scope. Some additional
+recommendations have also been given when appropriate.
+
+Scope
+•
+•
+•
+•
+•
+•
+•
+•
+•
+
+src/adapters/interfaces/IMidnightAdapter.sol
+src/adapters/interfaces/IMidnightAdapterFactory.sol
+src/adapters/libraries/DurationsLib.sol
+src/adapters/ratifiers/interfaces/IMidnightAdapterPriceRatifierV1.sol
+src/adapters/ratifiers/interfaces/IMidnightAdapterRateRatifierV1.sol
+src/adapters/ratifiers/MidnightAdapterPriceRatifierV1.sol
+src/adapters/ratifiers/MidnightAdapterRateRatifierV1.sol
+src/adapters/MidnightAdapter.sol
+src/adapters/MidnightAdapterFactory.sol
+
+Repository details
+•
+•
+
+Repository URL: https://github.com/morpho-org/vault-v2
+Commit hash: 6476e9d91245b0934377ef09edd201f6bf0e46ec
+
+About TrustSec
+TrustSec has been established by top-end blockchain security researcher Trust, in order to
+provide high quality auditing services. Trust is the leading auditor at competitive auditing
+service Code4rena, reported several critical issues to Immunefi bug bounty platform and is
+currently a Code4rena judge.
+
+About the Auditors
+Trust has established a dominating presence in the smart contract security ecosystem since
+2022. He is a resident on the Immunefi, Sherlock and C4 leaderboards and is now focused in
+auditing and managing audit teams under TrustSec. When taking time off auditing & bug
+hunting, he enjoys assessing bounty contests in C4 as a Supreme Court judge.
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+HollaDieWaldfee is a distinguished security expert with a track record of multiple first places
+in competitive audits. He is a Lead Auditor at TrustSec and Senior Watson at Sherlock.
+
+Disclaimer
+Smart contracts are an experimental technology with many known and unknown risks.
+TrustSec assumes no responsibility for any misbehavior, bugs or exploits affecting the audited
+code or any part of the deployment phase.
+Furthermore, it is known to all parties that changes to the audited code, including fixes of
+issues highlighted in this report, may introduce new issues and require further auditing.
+
+Methodology
+In general, the primary methodology used is manual auditing. The entire in-scope code has
+been deeply looked at and considered from different adversarial perspectives. Any additional
+dependencies on external code have also been reviewed.
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Qualitative analysis
+Metric
+
+Rating
+
+Comments
+
+Code complexity
+
+Good
+
+Documentation
+
+Excellent
+
+MidnightAdapter
+introduces complexity to
+integrate Midnight with
+the VaultV2 interface.
+The project is well
+documented.
+
+Best practices
+
+Excellent
+
+The project adheres to
+best practices.
+
+Centralization risks
+
+Excellent
+
+The
+adapter
+doesn’t
+introduce
+additional
+centralization risks to
+VaultV2.
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Findings
+Low severity findings
+TRST-L-1 A user’s force-deallocate offer can be used by anyone to exit at the user’s
+expense
+•
+•
+•
+
+Category: Front-running issues
+Source: MidnightAdapter.sol
+Status: Open
+
+Description
+In an illiquid vault, a depositor exits through forceDeallocate(). The adapter sells its credit into
+a buy offer chosen by the caller, the sale proceeds go to the caller, and the caller then pays
+the par value to the adapter:
+IMidnight(midnight).take(offer, ratifierData, assets, address(this), caller,
+address(0), hex"");
+SafeERC20Lib.safeTransferFrom(asset, caller, address(this), assets);
+
+When there is no buy liquidity, the user signs a dedicated buy offer and force-deallocates into
+it. In this flow the offer price does not matter to the user, because the user pays it as the buyer
+and receives it back as the receiver. A par price is therefore a natural choice.
+The offer is not bound to the user. Midnight passes taker == adapter to the ratifier for every
+forceDeallocate(), so the ratifier cannot tell which caller uses the offer. Any other depositor
+can front-run the user’s transaction with forceDeallocate() using the user’s offer:
+1. The adapter sells credit into the user’s offer. The user’s funds pay for it, and the frontrunner receives the proceeds.
+2. The front-runner pays the par value to the adapter with those same proceeds, so no
+capital is needed when the offer is priced at par.
+3. The front-runner withdraws the freed liquidity in cash.
+The user ends up having bought the credit with its own cash, while still holding all of its vault
+shares. Its offer is consumed, and the liquidity it created has been withdrawn by the frontrunner.
+Unlike competing for the adapter’s credit, this does not consume a shared resource on equal
+terms. The front-runner turns an in-kind exit into a cash exit with the victim’s money. The
+victim is denied its exit and receives an unintended position. If the victim then signs a new
+offer and completes its exit, it ends up with twice the intended credit position in the Midnight
+market. In a persistently illiquid vault, this can be repeated against every dedicated exit offer.
+Recommended mitigation
+It’s recommended to price dedicated force-deallocate offers at the lowest price above the
+settlement fee, capped by maxUnits. The price nets out in the user’s own exit, while a frontrunner would have to pay the par value for almost no proceeds and the user would receive
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+the credit for free. The cap should be set in maxUnits rather than maxAssets, since
+forceDeallocate() sells exactly assets units and maxUnits therefore limits the offer to the
+amount the user force-deallocates, regardless of the price. A maxAssets cap would instead
+apply to the buyer’s payment, which at this price is only a small fraction of the units and is
+rounded down. It would not reliably bound the credit sold into the offer, as takes whose
+payment rounds down to zero do not consume it at all. Alternatively, users can forcedeallocate through a helper contract that is the maker of the dedicated offer and only ratifies
+it within its own transaction: it enables its ratifier, calls forceDeallocate() and disables the
+ratifier atomically.
+Team response
+TBD
+
+TRST-L-2 Shared cap ids add up Midnight face value and other adapters’ current assets
+•
+•
+•
+
+Category: Logical issues
+Source: MidnightAdapter.sol
+Status: Open
+
+Description
+The MidnightAdapter reports allocation changes to the vault in units of stored net credit,
+which is the face value of the position at maturity. This includes all interest that is still to be
+earned:
+uint256 oldNetCredit = _marketData.netCredit;
+_marketData.netCredit = newNetCredit;
+// ...
+IVaultV2(parentVault).allocate(
+address(this), abi.encode(ids(market), int256(uint256(newNetCredit)) int256(oldNetCredit)), paidAssets
+);
+
+The MorphoMarketV1AdapterV2 instead reports the current supply assets at the time of the
+interaction:
+uint256 oldAllocation = allocation(marketParams);
+uint256 newAllocation = expectedSupplyAssets(marketId);
+// ...
+return (ids(marketParams), int256(newAllocation) - int256(oldAllocation));
+
+Both adapters return the same collateralToken id:
+// MorphoMarketV1AdapterV2.ids()
+ids_[1] = keccak256(abi.encode("collateralToken", marketParams.collateralToken));
+// MidnightAdapter.ids()
+idsArray[j++] = keccak256(abi.encode("collateralToken",
+market.collateralParams[i].token));
+
+A single cap therefore adds up two different quantities. The Midnight share exceeds the value
+it represents by a factor of 1 + rate * ttm, which is the inverse of the price the position was
+bought at. For a position bought at 0.9 for 180 days, every unit of value consumes 1.11 units
+of the shared cap, and for credit bought at 0.6 it consumes 1.67 units. The adapter bounds
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+neither how high the rate can be nor how low the purchase price can be, and maturities are
+only bounded by the timelocked maxTtm.
+This has the following consequences:
+1. Midnight positions use up shared collateral caps faster than their value justifies,
+crowding out MorphoMarketV1AdapterV2 allocations to the same collateral.
+2. If the MorphoMarketV1AdapterV2 is the liquidity adapter, deposits revert once the
+shared cap is reached, earlier than the curator intended.
+3. A curator setting caps in asset terms cannot express the intended exposure across
+adapters, since the same cap means a different exposure depending on which adapter
+allocates to the id.
+The Midnight allocation is never lower than the current value of the position, so the
+discrepancy cannot let exposure exceed a cap in value terms.
+Recommended mitigation
+It’s recommended to namespace the collateral ids of the MidnightAdapter, for example
+keccak256(abi.encode("midnight/collateralToken", token)), so that amounts in different
+units are never added up in one cap, and to document that Midnight caps are set in face value
+at maturity. Face value is an exact, stable and conservative measure of nominal exposure, so
+this removes the unit mixing without changing the adapter’s accounting.
+Reporting Midnight allocations in book value instead would also make the units consistent,
+but book value accretes between interactions and includes deferred shortfalls after belowbook sales. More generally, it assumes that book value reliably tracks market value.
+Team response
+TBD
+
+TRST-L-3 Relative caps compare Midnight face value with total assets in book value
+•
+•
+•
+
+Category: Logical issues
+Source: MidnightAdapter.sol
+Status: Open
+
+Description
+Relative caps limit an allocation to a fraction of the vault’s total assets. The MidnightAdapter
+allocates in face value at maturity, while firstTotalAssets is a current value that includes
+Midnight positions at their book value. Both relative cap checks on Midnight exposure
+compare these two different units.
+The duration caps in onBuy() compare face-value allocations with firstTotalAssets:
+uint256[] memory allocations = durationAllocations(affectedDurationCount);
+uint256 totalAssets = IVaultV2(parentVault).firstTotalAssets();
+// ...
+require(
+relativeCap == WAD || allocations[i] <= totalAssets.mulDivDown(relativeCap, WAD),
+DurationRelativeCapExceeded()
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+);
+
+The vault’s relative caps do the same for every id the adapter returns, such as the adapter id
+and its market config ids:
+require(
+_caps.relativeCap == WAD || _caps.allocation <=
+firstTotalAssets.mulDivDown(_caps.relativeCap, WAD),
+ErrorsLib.RelativeCapExceeded()
+);
+
+The effective relative cap is therefore the configured cap multiplied by the price the positions
+were bought at. For example, with a 50% relative cap and credit bought at 0.90 for 180 days
+(about 22% APR), only about 45% of the vault’s value can be allocated.
+The adapter bounds neither how high the rate can be nor how low the purchase price can be,
+and maturities are only bounded by the timelocked maxTtm. The effective cap also changes
+over time: it is tightest right after a purchase and approaches the configured value as positions
+near maturity. A curator therefore cannot target a stable allocation ratio, and the vault holds
+more idle or lower-yielding assets than configured.
+The check is stricter than intended, so it cannot let exposure exceed the configured fraction
+of the vault’s value.
+Recommended mitigation
+It’s recommended to document that the duration caps and the vault’s relative caps on
+Midnight ids bound face value relative to total assets in book value. The effective cap in value
+terms is then approximately the configured cap multiplied by the purchase price, and it
+approaches the configured cap as positions near maturity.
+Comparing book values instead, netCredit / (1 + rate * ttm), would make the units consistent.
+However, book value can underestimate the market value of a position, for example when
+market rates fall below the rate at which the position was bought. Caps on book value could
+then be exceeded in value terms, whereas face value is always an upper bound of a position’s
+value.
+Team response
+TBD
+
+TRST-L-4 take() does not bound the settlement and continuous fees
+•
+•
+•
+
+Category: Slippage issues
+Source: MidnightAdapter.sol
+Status: Open
+
+Description
+When the allocator takes an external offer through take(), Midnight prices the trade with the
+market’s settlement fee at execution time. The adapter pays the offer price plus the fee per
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+unit when it buys from a sell offer, and receives the offer price minus the fee when it sells into
+a buy offer:
+uint256 offerPrice = TickLib.tickToPrice(offer.tick);
+uint256 timeToMaturity = UtilsLib.zeroFloorSub(offer.market.maturity,
+block.timestamp);
+uint256 _settlementFee = settlementFee(id, timeToMaturity);
+uint256 sellerPrice = offer.buy ? offerPrice - _settlementFee : offerPrice;
+uint256 buyerPrice = sellerPrice + _settlementFee;
+
+Midnight’s fee setter can change the settlement fee at any time, up to 50 bps at 360 days to
+maturity. Midnight’s NatSpec notes that a taker might not get the expected price if the fee
+was just changed, and suggests an atomic price check in the taking contract. However, take()
+passes units to Midnight without checking the assets paid or received.
+Buys also depend on the market’s continuous fee, which Midnight charges on the bought
+credit as a pending fee and which lowers the net credit the adapter receives. The only bound
+is the offer’s continuousFeeCap, which the maker chooses. When the adapter takes a sell
+offer, the cap is therefore set by the seller, who has no reason to keep it low, and the adapter
+cannot state its own maximum.
+A fee increase that executes before the allocator’s transaction makes a taker-side buy more
+expensive and a taker-side sale less profitable than priced. The increase is bounded by
+Midnight’s maximum settlement and continuous fees. The checks in onBuy() and onSell() only
+reject buys below par or below minRate, and sales whose shortfall would push the rate below
+minRate or that the curator has disallowed. Since minRate defaults to 0 and is checked against
+the market’s blended rate, they do not protect the price the allocator expected. The adapter’s
+own offers are not affected: the settlement fee only changes the counterparty’s price, and the
+adapter sets the continuousFeeCap of its own buy offers.
+Recommended mitigation
+It’s recommended to let the allocator pass a maximum settlement fee to take() and, for buys,
+a maximum continuous fee, and to check Midnight’s current fees against them before calling
+Midnight’s take(). As Midnight’s settlementFee() reverts for markets that do not exist yet, the
+adapter should call touchMarket() first.
+Team response
+TBD
+
+TRST-L-5 setMinRate() is not timelocked, allowing zero-rate positions with an expected
+nominal loss
+•
+•
+•
+
+Category: Access control issues
+Source: MidnightAdapter.sol
+Status: Open
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Description
+Functions that can reduce the value depositors exit with must be timelocked, which is why
+setMaxTtm() is timelocked. However, minRate defaults to 0 and can be changed by the
+curator instantly:
+function setMinRate(uint256 newMinRate) external {
+require(msg.sender == IVaultV2(parentVault).curator(), NotAuthorized());
+minRate = newMinRate.toUint64();
+emit SetMinRate(newMinRate);
+}
+
+The interest earned until maturity is the only buffer against bad debt, which Midnight
+socializes to all lenders of a market. With a minRate of 0, the allocator can buy credit at par.
+The face value of the position then equals the amount paid, so any bad debt reduces the assets
+returned below the assets deposited. Since the expected bad debt of a credit position is nonzero, depositors must expect a nominal loss even when the position is held to maturity.
+Recommended mitigation
+It’s recommended to timelock setMinRate(), at least when it lowers minRate, so that
+depositors can exit before a lower floor applies.
+Team response
+TBD
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Previously known findings
+The findings below have already been disclosed prior to the audit and are presented for
+transparency and the value of the recommendations offered. It should not be assumed the
+list below is comprehensive of all known issues.
+
+TRST-PR-1 Tokens that cap and decrease the maximum allowance can block the
+adapter
+•
+•
+•
+
+Category: Integration issues
+Source: MidnightAdapter.sol
+Status: Open
+
+Description
+MidnightAdapter approves type(uint256).max of its asset to Midnight and to the parent vault
+once, in its constructor:
+SafeERC20Lib.safeApprove(asset, _midnight, type(uint256).max);
+SafeERC20Lib.safeApprove(asset, _parentVault, type(uint256).max);
+
+Some tokens, such as UNI and COMP, store allowances in fewer bits and cap them at
+type(uint96).max. These tokens treat the capped value as an infinite allowance and do not
+decrease it on transfers. However, if a token caps the allowance and still decreases it on
+transfers, the allowance eventually runs out. The parent vault can then no longer pull assets
+from the adapter on deallocations and Midnight can no longer pull assets from the adapter
+on buys, so the adapter stops working.
+Recommended mitigation
+It’s recommended to restore the maximum allowance before pulling assets whenever it has
+dropped below a threshold, e.g. by approving 0 and then type(uint256).max to support USDTlike tokens.
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Additional recommendations
+TRST-R-1 MidnightAdapterFactory uses the same durations for all adapters
+The createMidnightAdapter() function takes a salt parameter, which allows deploying
+multiple adapters for the same parent vault. Different adapters of the same vault can
+intentionally be configured differently, e.g. one adapter for short-duration markets with a
+short timelock and another for long-duration markets with stricter limits and longer timelocks.
+However, the durations are set once in the constructor of MidnightAdapterFactory and are
+passed to every adapter it creates:
+function createMidnightAdapter(address parentVault, bytes32 salt) external returns
+(address) {
+address _midnightAdapter = address(new MidnightAdapter{salt: salt}(parentVault,
+midnight, durations));
+midnightAdapter[parentVault][salt] = _midnightAdapter;
+isMidnightAdapter[_midnightAdapter] = true;
+emit CreateMidnightAdapter(parentVault, salt, _midnightAdapter);
+return _midnightAdapter;
+}
+
+As a result, all adapters created by the factory share the same durations, even though duration
+caps are a natural parameter to differentiate between adapters of the same vault. It is
+recommended to allow configuring the durations per adapter, e.g. by passing them as a
+parameter to createMidnightAdapter().
+
+TRST-R-2 Unused maturity bits should be reallocated to the rate
+MarketData packs netCredit, rate, maturity, index and forceSellable into a single slot, with
+maturity as a uint48 and rate as a WAD-scaled per-second uint64:
+struct MarketData {
+uint128 netCredit;
+uint64 rate;
+uint48 maturity;
+uint8 index;
+bool forceSellable;
+}
+
+The upper 8 bits of maturity can never be used. Midnight only creates markets with
+market.maturity <= block.timestamp + 100 * 365 days, and the adapter only stores the
+maturities of markets it has traded in. A uint40 holds timestamps up to the year ~36,800.
+The rate, on the other hand, can overflow in onBuy():
+_marketData.rate = (newNetCredit - amortizedValue).mulDivDown(WAD, amortizedValue *
+ttm).toUint64();
+
+The maximum rate is type(uint64).max / WAD ≈ 18.45 per second. A first buy in a market
+therefore reverts with CastOverflow() when the price is below 1 / (1 + 18.45 * ttm). This is
+about 5.1% at 1 second, 0.09% at 1 minute, 1.5e-5 at 1 hour and 6.3e-7 at 1 day before
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+maturity. Given Midnight’s smallest non-zero tick price of 1e-7, the overflow can be reached
+up to about 6.3 days before maturity. The impact is limited to such buys reverting. onSell()
+cannot increase the rate, and withdrawals, forceDeallocate() and realAssets() are unaffected.
+It’s recommended to reduce maturity to a uint40 and widen rate to a uint72, which costs no
+additional storage. This raises the maximum rate by a factor of 256, to ~4,722 per second. The
+overflow is then only reachable in the last ~35 minutes before maturity, at prices below about
+0.02%.
+
+TRST-R-3 Interest accrual in forceDeallocate() path is unnecessary
+In the forceDeallocate() path, MidnightAdapter.deallocate() accrues the parent vault’s
+interest before selling the adapter’s credit to the provided buy offer:
+IVaultV2(parentVault).accrueInterest();
+// Skip onSell since we are already in a deallocate call.
+IMidnight(midnight).take(offer, ratifierData, assets, address(this), caller,
+address(0), hex"");
+SafeERC20Lib.safeTransferFrom(asset, caller, address(this), assets);
+
+This accrual is not necessary. VaultV2.deallocate() itself does not accrue interest since it does
+not read totalAssets or firstTotalAssets. Without the accrual in the adapter, the first accrual
+of the transaction happens when the penalty shares are withdrawn in
+VaultV2.forceDeallocate():
+uint256 penaltyShares = withdraw(penaltyAssets, address(this), onBehalf);
+
+The accrual only affects who benefits from the sale. The caller pays the face value of the sold
+credit to the adapter, which before maturity is higher than the book value of that credit in
+realAssets(). Since the accrual happens before the sale and further accruals in the same
+transaction are no-ops, this gain is only reflected in totalAssets in a later transaction and does
+not benefit the user that is force deallocating and exiting. Without the accrual, the exiting user
+receives up to (face value - book value of sold credit) * redeemed shares / total supply, within
+the limits given by maxRate.
+It is recommended to remove the accrual. If the intention is that gains from sales should not
+benefit users exiting in the same transaction, interest should consistently be accrued in
+onSell() as well.
+
+TRST-R-4 createMidnightAdapter() can be front-run to make the transaction revert
+MidnightAdapterFactory.createMidnightAdapter() deploys the adapter with CREATE2 and
+uses the salt provided by the caller without combining it with msg.sender:
+address _midnightAdapter = address(new MidnightAdapter{salt: salt}(parentVault,
+midnight, durations));
+
+TrustSec
+
+Morpho - MidnightAdapter
+
+Since the deployed adapter only depends on parentVault, salt and the factory’s configuration,
+anyone who observes a pending createMidnightAdapter() call can submit the same call first.
+The front-running transaction deploys the exact same adapter, so it cannot be used to deploy
+a different adapter or change its configuration. However, the original transaction reverts since
+the adapter address is already in use. This is a problem if the adapter is created as part of a
+larger transaction, such as a deployment script that creates and configures the adapter
+atomically.
+It is recommended to use a get-or-create pattern that returns the existing adapter if
+midnightAdapter[parentVault][salt] is already set instead of reverting.
+
+TRST-R-5 setIsRootRatified() should use nonce protection since roots are managed by
+multiple parties
+In Midnight’s RateRatifierV1, setIsRootRatified() does not use nonce protection since a
+maker’s authorized addresses are not expected to manage the same roots.
+MidnightAdapterRateRatifierV1 and MidnightAdapterPriceRatifierV1 use the same direct
+setter, but roots are managed by all allocators and sentinels of the adapter’s parent vault:
+function setIsRootRatified(address maker, bytes32 root, bool newIsRootRatified)
+external returns (bytes32) {
